@@ -23,6 +23,7 @@ jobs:
           - providers/Flagd
           - providers/Split
           - providers/GoFeatureFlag
+          - providers/Ofrep
           # - providers/CloudBees  # disabled: revert after issue is resolved (#92)
           # - providers/Flagsmith  # not yet wired into CI
       fail-fast: false

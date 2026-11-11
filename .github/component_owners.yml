@@ -18,6 +18,8 @@ components:
   providers/GoFeatureFlag:
     - JamieSinn
     - thomaspoignant
+  providers/Ofrep:
+    - JamieSinn
   providers/Split:
     - JamieSinn
 
