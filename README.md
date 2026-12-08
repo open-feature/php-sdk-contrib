@@ -15,6 +15,7 @@ The `php-contrib-sdk` repository is a monorepository containing various provider
   - [Split](./providers/Split/README.md)
   - [CloudBees](./providers/CloudBees/README.md)
   - [GO Feature Flag](./providers/GoFeatureFlag/README.md)
+  - [OFREP](./providers/Ofrep/README.md)
 - Hooks
   - [OpenTelemetry](./hooks/OpenTelemetry/README.md)
   - [Datadog](./hooks/DDTrace/README.md)

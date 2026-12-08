@@ -30,6 +30,9 @@
     },
     "providers/Flagsmith": {
       "package-name": "open-feature/flagsmith-provider"
+    },
+    "providers/Ofrep": {
+      "package-name": "open-feature/ofrep-provider"
     }
   }
 }

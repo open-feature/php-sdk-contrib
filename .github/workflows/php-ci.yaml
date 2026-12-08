@@ -25,6 +25,7 @@ jobs:
           - providers/GoFeatureFlag
           - providers/CloudBees
           - providers/Flagsmith
+          - providers/Ofrep
         exclude:
           # flagsmith-php-client pulls softcreatr/jsonpath, which has no release covering PHP 8.2-8.5
           # Remove once PHP 8.2 support is dropped (EOL 2027-01-01) and jsonpath is bumped to 2.x.

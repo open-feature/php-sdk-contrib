@@ -61,6 +61,7 @@ jobs:
           - [provider, split, Split]
           - [provider, go-feature-flag, GoFeatureFlag]
           - [provider, flagsmith, Flagsmith]
+          - [provider, ofrep, Ofrep]
     # Job env overrides the env a Docker action declares for itself. Do not
     # reuse the git-filter-repo action's names (TARGET_BRANCH, TARGET_REPO,
     # TAG_FILTER...): a job-level TARGET_BRANCH made tag mode push to main.
