@@ -10,6 +10,9 @@ use OpenFeature\Providers\Ofrep\exception\InvalidConfigException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
+use const INF;
+use const NAN;
+
 class OfrepConfigTest extends TestCase
 {
     /**
@@ -64,13 +67,13 @@ class OfrepConfigTest extends TestCase
     /**
      * @return array<string, array{float}>
      */
-    public static function nonPositiveTimeouts(): array
+    public static function invalidTimeouts(): array
     {
-        return ['zero' => [0.0], 'negative' => [-1.0]];
+        return ['zero' => [0.0], 'negative' => [-1.0], 'NAN' => [NAN], 'infinite' => [INF]];
     }
 
-    #[DataProvider('nonPositiveTimeouts')]
-    public function testRejectsNonPositiveTimeout(float $timeout): void
+    #[DataProvider('invalidTimeouts')]
+    public function testRejectsInvalidTimeout(float $timeout): void
     {
         $this->expectException(InvalidConfigException::class);
 

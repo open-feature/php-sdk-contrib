@@ -270,6 +270,23 @@ class OfrepClientBulkTest extends TestCase
         $this->assertFalse($http->requests[1]->hasHeader('If-None-Match'));
     }
 
+    public function testCacheEtagOverridesUserSetIfNoneMatch(): void
+    {
+        $http = new RecordingHttpClient(self::bulk(etag: '"v1"'), new Response(304));
+        $client = $this->client($http, [
+            'cacheTtl' => 60,
+            'headers' => ['If-None-Match' => '"static"'],
+            'headersFactory' => static fn (): array => ['if-none-match' => '"factory"'],
+        ]);
+
+        $client->evaluate('banner', null);
+        $this->now = self::NOW + 60;
+        $this->assertTrue($client->evaluate('banner', null)->value);
+
+        // A 304 keeps the cached flags, so it must answer the cached entry's own ETag.
+        $this->assertSame(['"v1"'], $http->requests[1]->getHeader('If-None-Match'));
+    }
+
     public function testExpiredFailureIsRetried(): void
     {
         $http = new RecordingHttpClient(new Response(500), self::bulk());

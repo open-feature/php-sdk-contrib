@@ -43,7 +43,7 @@ class OfrepClientTest extends TestCase
 
     public function testBuildsEvaluationRequest(): void
     {
-        $http = new RecordingHttpClient(self::ok());
+        $http = new RecordingHttpClient(new Response(200, [], '{"key":"my flag/x","value":true,"reason":"STATIC"}'));
         $client = $this->client($http, ['baseUrl' => 'https://flags.example.com/api/']);
 
         $client->evaluate('my flag/x', new EvaluationContext('user-1', new Attributes([
@@ -106,6 +106,10 @@ class OfrepClientTest extends TestCase
                 new EvaluationContext(null, new Attributes(['targetingKey' => 'from-attribute'])),
                 ['targetingKey' => 'from-attribute'],
             ],
+            'context key replaces a non-string attribute' => [
+                new EvaluationContext('from-context', new Attributes(['targetingKey' => 42])),
+                ['targetingKey' => 'from-context'],
+            ],
         ];
     }
 
@@ -120,6 +124,42 @@ class OfrepClientTest extends TestCase
         $this->client($http)->evaluate('flag', $context);
 
         $this->assertSame(['context' => $expectedContext], json_decode((string) $http->lastRequest()->getBody(), true));
+    }
+
+    /**
+     * @return array<string, array{mixed}>
+     */
+    public static function nonStringTargetingKeyAttributes(): array
+    {
+        return ['integer' => [42], 'null' => [null], 'list' => [['user-1']]];
+    }
+
+    #[DataProvider('nonStringTargetingKeyAttributes')]
+    public function testNonStringTargetingKeyAttributeIsInvalidContext(mixed $value): void
+    {
+        // OFREP requires targetingKey to be a string.
+        $http = new RecordingHttpClient();
+
+        $this->assertFailure(
+            fn () => $this->client($http)->evaluate('flag', new EvaluationContext(null, new Attributes(['targetingKey' => $value]))),
+            ErrorCode::INVALID_CONTEXT(),
+            'targetingKey',
+        );
+        $this->assertCount(0, $http->requests);
+    }
+
+    public function testSelfReferencingContextIsInvalidContext(): void
+    {
+        $http = new RecordingHttpClient();
+        $attributes = ['name' => 'loop'];
+        $attributes['self'] = &$attributes;
+
+        $this->assertFailure(
+            fn () => $this->client($http)->evaluate('flag', new EvaluationContext('user-1', new Attributes(['nested' => $attributes]))),
+            ErrorCode::INVALID_CONTEXT(),
+            'Maximum stack depth exceeded',
+        );
+        $this->assertCount(0, $http->requests);
     }
 
     /**
@@ -202,6 +242,18 @@ class OfrepClientTest extends TestCase
         $request = $http->lastRequest();
         $this->assertSame(['Bearer rotated'], $request->getHeader('Authorization'));
         $this->assertSame('kept', $request->getHeaderLine('X-Static'));
+    }
+
+    public function testFactoryHeadersOverrideCaseVariantStaticHeaders(): void
+    {
+        $http = new RecordingHttpClient(self::ok());
+
+        $this->client($http, [
+            'headers' => ['X-Token' => 'static', 'x-token' => 'static-lowercase'],
+            'headersFactory' => static fn (): array => ['X-Token' => 'rotated'],
+        ])->evaluate('flag', null);
+
+        $this->assertSame(['rotated'], $http->lastRequest()->getHeader('X-Token'));
     }
 
     public function testHeadersFactoryIsCalledForEveryRequest(): void

@@ -12,6 +12,7 @@ use Psr\Http\Message\StreamFactoryInterface;
 
 use function filter_var;
 use function in_array;
+use function is_finite;
 use function is_string;
 use function parse_url;
 use function rtrim;
@@ -72,8 +73,8 @@ class OfrepConfig
     ) {
         $this->baseUrl = self::validateBaseUrl($baseUrl);
 
-        if ($timeout <= 0) {
-            throw new InvalidConfigException('Timeout must be greater than 0 seconds');
+        if (!is_finite($timeout) || $timeout <= 0) {
+            throw new InvalidConfigException('Timeout must be a finite number of seconds greater than 0');
         }
 
         if ($networkErrorBackoff < 0) {

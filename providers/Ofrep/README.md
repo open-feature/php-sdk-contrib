@@ -108,8 +108,13 @@ Errors return the default value with reason `ERROR`.
 | `401`, `403`, `429`, other statuses     | `GENERAL`                               |
 | network failure                         | `GENERAL`                               |
 | flag without a string `key` or `reason` | `PARSE_ERROR`                           |
+| single-flag response for another `key`  | `PARSE_ERROR`                           |
 
 `errorDetails` and `metadata` from an error body are kept. A bad item in a bulk response only affects its own flag.
+
+A context that can't be sent returns `INVALID_CONTEXT` without a request. Examples are values JSON can't encode, such as
+`NAN`, arrays that reference themselves, and a `targetingKey` attribute that isn't a string when there is no targeting
+key.
 
 A failed bulk request is cached, so the other flags for that context fail without another request. Rate limits and
 network failures are not cached.

@@ -241,9 +241,12 @@ final class OfrepClient
             ->withHeader('Accept', 'application/json')
             ->withBody($this->streamFactory->createStream($body));
 
-        // withHeader() is case-insensitive, so later headers win.
-        foreach ([...$this->config->getHeaders(), ...$this->resolveDynamicHeaders(), ...$extraHeaders] as $name => $value) {
-            $request = $request->withHeader($name, $value);
+        // Apply each source in turn so later ones win: withHeader() replaces case-insensitively. Merging the arrays first
+        // would not work, because a replaced key keeps its position and can land before a case variant it should replace.
+        foreach ([$this->config->getHeaders(), $this->resolveDynamicHeaders(), $extraHeaders] as $headers) {
+            foreach ($headers as $name => $value) {
+                $request = $request->withHeader($name, $value);
+            }
         }
 
         return $request;
@@ -385,6 +388,11 @@ final class OfrepClient
 
         if (!isset($fields['key']) || !is_string($fields['key'])) {
             throw self::parseError($flagKey, 'key is required and must be a string');
+        }
+
+        // Bulk items are looked up by key, so only a single-flag response can be for another flag.
+        if ($fields['key'] !== $flagKey) {
+            throw self::parseError($flagKey, sprintf('response is for flag "%s"', $fields['key']));
         }
 
         $reason = $fields['reason'] ?? null;

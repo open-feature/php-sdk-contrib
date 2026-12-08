@@ -327,6 +327,7 @@ class OfrepProviderTest extends TestCase
             'empty object' => ['{}'],
             'missing key' => ['{"value":true,"reason":"STATIC"}'],
             'key not a string' => ['{"key":1,"value":true,"reason":"STATIC"}'],
+            'key for another flag' => ['{"key":"other","value":true,"reason":"STATIC"}'],
             'missing reason' => ['{"key":"flag","value":true}'],
             'null reason' => ['{"key":"flag","value":true,"reason":null}'],
             'reason not a string' => ['{"key":"flag","value":true,"reason":5}'],
