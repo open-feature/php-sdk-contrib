@@ -23,6 +23,7 @@
   ],
   "require": {
     "php": "^8.2",
+    "ext-filter": "*",
     "open-feature/sdk": "^2.0",
     "splitsoftware/split-sdk-php": "^7.1"
   },
