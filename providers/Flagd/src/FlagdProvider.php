@@ -49,6 +49,9 @@ class FlagdProvider extends AbstractProvider implements Provider
         return $this->service->resolveValue($flagKey, FlagValueType::FLOAT, $defaultValue, $context);
     }
 
+    /**
+     * @param mixed[]|null $defaultValue
+     */
     public function resolveObjectValue(string $flagKey, mixed $defaultValue, ?EvaluationContext $context = null): ResolutionDetails
     {
         return $this->service->resolveValue($flagKey, FlagValueType::OBJECT, $defaultValue, $context);

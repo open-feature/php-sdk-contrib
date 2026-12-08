@@ -149,6 +149,9 @@ class GoFeatureFlagProvider extends AbstractProvider implements Provider
         return $this->evaluate($flagKey, $defaultValue, ['double'], $context);
     }
 
+    /**
+     * @param mixed[]|null $defaultValue
+     */
     public function resolveObjectValue(string $flagKey, mixed $defaultValue, ?EvaluationContext $context = null): ResolutionDetails
     {
         return $this->evaluate($flagKey, $defaultValue, ['array'], $context);
