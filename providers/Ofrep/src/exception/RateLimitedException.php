@@ -11,7 +11,7 @@ use function gmdate;
 use const DATE_RFC3339;
 
 /**
- * The OFREP service answered 429, or an earlier 429 asked us not to call it before a given time.
+ * Thrown on a 429, and while an earlier 429's `Retry-After` time hasn't passed.
  */
 class RateLimitedException extends OfrepException
 {
@@ -25,7 +25,7 @@ class RateLimitedException extends OfrepException
     }
 
     /**
-     * Unix timestamp before which no further requests are sent, if the service provided one.
+     * Unix time when requests resume, or null if the service sent no usable `Retry-After`.
      */
     public function getRetryAfter(): ?int
     {

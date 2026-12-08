@@ -19,14 +19,14 @@ use const JSON_UNESCAPED_SLASHES;
 /**
  * Builds the JSON body of an OFREP evaluation request.
  *
- * Internal to this package: not part of the public API and may change without notice.
+ * Not part of the public API.
  */
 final class ContextSerializer
 {
     /**
      * @return string `{"context": {...}}`
      *
-     * @throws JsonException if the context holds a value JSON cannot represent (e.g. NAN or invalid UTF-8).
+     * @throws JsonException for values JSON can't encode, such as NAN or invalid UTF-8.
      */
     public static function toRequestBody(?EvaluationContext $context): string
     {
@@ -50,8 +50,7 @@ final class ContextSerializer
     }
 
     /**
-     * Converts DateTime values (at any depth) to RFC 3339 strings, which json_encode
-     * would otherwise turn into `{"date": ..., "timezone_type": ...}` objects.
+     * Converts DateTime values at any depth to RFC 3339 strings.
      *
      * @param array<array-key, mixed> $values
      *

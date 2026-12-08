@@ -14,7 +14,7 @@ use function array_shift;
 use function count;
 
 /**
- * A PSR-18 client that replays queued responses (or exceptions) and records every request it receives.
+ * PSR-18 client that returns queued responses or exceptions and records each request.
  */
 final class RecordingHttpClient implements ClientInterface
 {

@@ -17,8 +17,8 @@ use OpenFeature\interfaces\provider\Reason;
 use OpenFeature\interfaces\provider\ResolutionDetails;
 use Throwable;
 
+use function floor;
 use function get_debug_type;
-use function is_array;
 use function is_bool;
 use function is_float;
 use function is_int;
@@ -26,13 +26,10 @@ use function is_string;
 use function sprintf;
 use function strtolower;
 
+use const PHP_INT_MIN;
+
 /**
- * OpenFeature provider for any service that implements the OpenFeature Remote
- * Evaluation Protocol (OFREP).
- *
- * Each evaluation is a single `POST {baseUrl}/ofrep/v1/evaluate/flags/{key}`
- * carrying the evaluation context, as described by the OFREP server-side
- * (dynamic context) provider guideline.
+ * OpenFeature provider for services that implement the OpenFeature Remote Evaluation Protocol (OFREP).
  *
  * @see https://github.com/open-feature/protocol
  */
@@ -45,6 +42,14 @@ class OfrepProvider extends AbstractProvider implements Provider
     public function __construct(OfrepConfig $config)
     {
         $this->client = new OfrepClient($config);
+    }
+
+    /**
+     * Clears cached bulk evaluations. In long-running workers, call this at the start of each request.
+     */
+    public function clearCache(): void
+    {
+        $this->client->clearCache();
     }
 
     public function resolveBooleanValue(string $flagKey, bool $defaultValue, ?EvaluationContext $context = null): ResolutionDetails
@@ -92,7 +97,7 @@ class OfrepProvider extends AbstractProvider implements Provider
         }
 
         if (!$result->hasValue) {
-            // The service deferred to the code default (`codeDefaultFlag` in the spec).
+            // No value: use the caller's default.
             $builder = (new ResolutionDetailsBuilder())
                 ->withValue($defaultValue)
                 ->withReason($result->reason)
@@ -139,12 +144,28 @@ class OfrepProvider extends AbstractProvider implements Provider
         return match ($type) {
             FlagValueType::BOOLEAN => is_bool($value) ? $value : null,
             FlagValueType::STRING => is_string($value) ? $value : null,
-            // JSON floats such as 3.5 are rejected rather than truncated.
-            FlagValueType::INTEGER => is_int($value) ? $value : null,
-            // json_decode() returns whole numbers as int, so accept those for float flags.
+            FlagValueType::INTEGER => self::toInteger($value),
+            // json_decode() returns whole numbers as int.
             FlagValueType::FLOAT => is_float($value) || is_int($value) ? (float) $value : null,
-            FlagValueType::OBJECT => is_array($value) ? $value : null,
+            FlagValueType::OBJECT => OfrepClient::isJsonObject($value) ? $value : null,
         };
+    }
+
+    /**
+     * Accepts whole-number floats such as 3.0, as JSON Schema `integer` does.
+     */
+    private static function toInteger(mixed $value): ?int
+    {
+        if (is_int($value)) {
+            return $value;
+        }
+
+        // The range check keeps the cast from overflowing.
+        if (is_float($value) && floor($value) === $value && $value >= (float) PHP_INT_MIN && $value < -(float) PHP_INT_MIN) {
+            return (int) $value;
+        }
+
+        return null;
     }
 
     /**

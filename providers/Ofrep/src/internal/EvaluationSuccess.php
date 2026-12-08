@@ -5,15 +5,14 @@ declare(strict_types=1);
 namespace OpenFeature\Providers\Ofrep\internal;
 
 /**
- * A successful (HTTP 200) OFREP evaluation.
+ * A successful flag evaluation.
  *
- * Internal to this package: not part of the public API and may change without notice.
+ * Not part of the public API.
  */
 final class EvaluationSuccess
 {
     /**
-     * @param bool $hasValue False when the response carried no `value` (the spec's
-     *     `codeDefaultFlag`), meaning the caller's default value should be used.
+     * @param bool $hasValue False when the response had no `value`, meaning the caller's default applies.
      * @param array<string, bool|string|int|float> $metadata
      */
     public function __construct(

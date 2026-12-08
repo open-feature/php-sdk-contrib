@@ -23,6 +23,9 @@ class OfrepConfigTest extends TestCase
             'missing scheme' => ['flags.example.com'],
             'ftp scheme' => ['ftp://flags.example.com'],
             'file scheme' => ['file:///etc/passwd'],
+            'query string' => ['https://flags.example.com/api?tenant=1'],
+            'empty query string' => ['https://flags.example.com?'],
+            'fragment' => ['https://flags.example.com#section'],
         ];
     }
 
@@ -32,6 +35,11 @@ class OfrepConfigTest extends TestCase
         $this->expectException(InvalidConfigException::class);
 
         new OfrepConfig($baseUrl);
+    }
+
+    public function testAcceptsUppercaseScheme(): void
+    {
+        $this->assertSame('HTTPS://flags.example.com', (new OfrepConfig('HTTPS://flags.example.com'))->getBaseUrl());
     }
 
     public function testStripsTrailingSlashFromBaseUrl(): void
@@ -45,6 +53,7 @@ class OfrepConfigTest extends TestCase
         $config = new OfrepConfig('https://flags.example.com');
 
         $this->assertSame(10.0, $config->getTimeout());
+        $this->assertSame(5, $config->getNetworkErrorBackoff());
         $this->assertSame([], $config->getHeaders());
         $this->assertNull($config->getHeadersFactory());
         $this->assertNull($config->getHttpClient());
@@ -52,11 +61,32 @@ class OfrepConfigTest extends TestCase
         $this->assertNull($config->getStreamFactory());
     }
 
-    public function testRejectsNonPositiveTimeout(): void
+    /**
+     * @return array<string, array{float}>
+     */
+    public static function nonPositiveTimeouts(): array
+    {
+        return ['zero' => [0.0], 'negative' => [-1.0]];
+    }
+
+    #[DataProvider('nonPositiveTimeouts')]
+    public function testRejectsNonPositiveTimeout(float $timeout): void
     {
         $this->expectException(InvalidConfigException::class);
 
-        new OfrepConfig('https://flags.example.com', timeout: 0.0);
+        new OfrepConfig('https://flags.example.com', timeout: $timeout);
+    }
+
+    public function testRejectsNegativeNetworkErrorBackoff(): void
+    {
+        $this->expectException(InvalidConfigException::class);
+
+        new OfrepConfig('https://flags.example.com', networkErrorBackoff: -1);
+    }
+
+    public function testKeepsCustomTimeout(): void
+    {
+        $this->assertSame(2.5, (new OfrepConfig('https://flags.example.com', timeout: 2.5))->getTimeout());
     }
 
     public function testBearerTokenAndApiKeyBecomeHeaders(): void

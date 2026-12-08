@@ -82,11 +82,40 @@ class OfrepProviderTest extends TestCase
         $this->assertNull($details->getError());
     }
 
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function integerValues(): array
+    {
+        return [
+            'zero fraction' => ['3.0', 3],
+            'exponent' => ['1e2', 100],
+            'negative' => ['-7', -7],
+        ];
+    }
+
+    #[DataProvider('integerValues')]
+    public function testIntegerFlagAcceptsJsonSchemaIntegers(string $json, int $expected): void
+    {
+        $details = $this->provider(self::raw($json))->resolveIntegerValue('flag', 1);
+
+        $this->assertSame($expected, $details->getValue());
+        $this->assertNull($details->getError());
+    }
+
     public function testResolvesObject(): void
     {
-        $details = $this->provider(self::success(['color' => 'blue', 'sizes' => [1, 2]]))->resolveObjectValue('flag', []);
+        $details = $this->provider(self::success(['color' => 'blue', 'sizes' => [1, 2], 'nested' => ['a' => null]]))->resolveObjectValue('flag', []);
 
-        $this->assertSame(['color' => 'blue', 'sizes' => [1, 2]], $details->getValue());
+        $this->assertSame(['color' => 'blue', 'sizes' => [1, 2], 'nested' => ['a' => null]], $details->getValue());
+        $this->assertNull($details->getError());
+    }
+
+    public function testResolvesEmptyObject(): void
+    {
+        $details = $this->provider(self::raw('{}'))->resolveObjectValue('flag', ['default' => true]);
+
+        $this->assertSame([], $details->getValue());
         $this->assertNull($details->getError());
     }
 
@@ -110,11 +139,15 @@ class OfrepProviderTest extends TestCase
     {
         return [
             'float for integer' => ['resolveIntegerValue', 3.5, 1],
+            'float beyond integer range' => ['resolveIntegerValue', 1e300, 1],
+            'boolean for integer' => ['resolveIntegerValue', true, 1],
             'numeric string for integer' => ['resolveIntegerValue', '3', 1],
             'string for boolean' => ['resolveBooleanValue', 'true', false],
             'integer for string' => ['resolveStringValue', 1, 'x'],
             'string for float' => ['resolveFloatValue', '1.5', 0.5],
             'string for object' => ['resolveObjectValue', 'x', []],
+            'array for object' => ['resolveObjectValue', [1, 2], ['default' => true]],
+            'object for string' => ['resolveStringValue', ['a' => 1], 'x'],
             'null value' => ['resolveBooleanValue', null, false],
         ];
     }
@@ -134,6 +167,24 @@ class OfrepProviderTest extends TestCase
         $this->assertError($details, ErrorCode::TYPE_MISMATCH());
     }
 
+    public function testIntegerBeyondRangeIsTypeMismatch(): void
+    {
+        // json_decode() returns 2^63 as a float.
+        $details = $this->provider(self::raw('9223372036854775808'))->resolveIntegerValue('flag', 1);
+
+        $this->assertSame(1, $details->getValue());
+        $this->assertError($details, ErrorCode::TYPE_MISMATCH());
+    }
+
+    public function testTypeMismatchKeepsMetadata(): void
+    {
+        $details = $this->provider(self::json(200, ['key' => 'flag', 'value' => ['a' => 1], 'reason' => 'STATIC', 'metadata' => ['team' => 'web']]))
+            ->resolveBooleanValue('flag', false);
+
+        $this->assertError($details, ErrorCode::TYPE_MISMATCH(), 'Flag "flag" resolved to array, expected boolean');
+        $this->assertSame(['team' => 'web'], $details->getMetadata());
+    }
+
     /**
      * @return array<string, array{string, ErrorCode}>
      */
@@ -141,6 +192,9 @@ class OfrepProviderTest extends TestCase
     {
         return [
             'PARSE_ERROR' => ['PARSE_ERROR', ErrorCode::PARSE_ERROR()],
+            'PROVIDER_NOT_READY' => ['PROVIDER_NOT_READY', ErrorCode::PROVIDER_NOT_READY()],
+            'FLAG_NOT_FOUND' => ['FLAG_NOT_FOUND', ErrorCode::FLAG_NOT_FOUND()],
+            'TYPE_MISMATCH' => ['TYPE_MISMATCH', ErrorCode::TYPE_MISMATCH()],
             'TARGETING_KEY_MISSING' => ['TARGETING_KEY_MISSING', ErrorCode::TARGETING_KEY_MISSING()],
             'INVALID_CONTEXT' => ['INVALID_CONTEXT', ErrorCode::INVALID_CONTEXT()],
             'GENERAL' => ['GENERAL', ErrorCode::GENERAL()],
@@ -164,6 +218,22 @@ class OfrepProviderTest extends TestCase
         $details = $this->provider(new Response(400, [], 'oops'))->resolveBooleanValue('flag', true);
 
         $this->assertError($details, ErrorCode::GENERAL(), 'Flag evaluation failed (HTTP 400)');
+    }
+
+    public function testBadRequestKeepsMetadata(): void
+    {
+        $details = $this->provider(self::json(400, ['key' => 'flag', 'errorCode' => 'INVALID_CONTEXT', 'metadata' => ['set' => 'prod', 'nested' => ['x' => 1]]]))
+            ->resolveBooleanValue('flag', true);
+
+        $this->assertError($details, ErrorCode::INVALID_CONTEXT(), 'Flag evaluation failed (HTTP 400)');
+        $this->assertSame(['set' => 'prod'], $details->getMetadata());
+    }
+
+    public function testBadRequestWithNonStringErrorCodeIsGeneral(): void
+    {
+        $details = $this->provider(self::json(400, ['key' => 'flag', 'errorCode' => 5, 'errorDetails' => 'bad']))->resolveBooleanValue('flag', true);
+
+        $this->assertError($details, ErrorCode::GENERAL(), 'bad');
     }
 
     /**
@@ -199,6 +269,13 @@ class OfrepProviderTest extends TestCase
         $this->assertSame(['set' => 'prod'], $details->getMetadata());
     }
 
+    public function testNotFoundIsAlwaysFlagNotFound(): void
+    {
+        $details = $this->provider(self::json(404, ['key' => 'flag', 'errorCode' => 'GENERAL', 'errorDetails' => 'gone']))->resolveIntegerValue('flag', 7);
+
+        $this->assertError($details, ErrorCode::FLAG_NOT_FOUND(), 'gone');
+    }
+
     public function testNotFoundWithoutBody(): void
     {
         $details = $this->provider(new Response(404))->resolveIntegerValue('flag', 7);
@@ -215,6 +292,29 @@ class OfrepProviderTest extends TestCase
     }
 
     /**
+     * @return array<string, array{Response, string}>
+     */
+    public static function unexpectedResponses(): array
+    {
+        return [
+            '500 without body' => [new Response(500), 'Unexpected response from the OFREP service (HTTP 500)'],
+            '502 with HTML body' => [new Response(502, [], '<html>Bad Gateway</html>'), 'Unexpected response from the OFREP service (HTTP 502)'],
+            '201' => [self::success(true, 201), 'Unexpected response from the OFREP service (HTTP 201)'],
+            '204' => [new Response(204), 'Unexpected response from the OFREP service (HTTP 204)'],
+            '302' => [new Response(302, ['Location' => 'https://elsewhere.example.com']), 'Unexpected response from the OFREP service (HTTP 302)'],
+        ];
+    }
+
+    #[DataProvider('unexpectedResponses')]
+    public function testUnexpectedResponseIsGeneral(Response $response, string $message): void
+    {
+        $details = $this->provider($response)->resolveBooleanValue('flag', false);
+
+        $this->assertFalse($details->getValue());
+        $this->assertError($details, ErrorCode::GENERAL(), $message);
+    }
+
+    /**
      * @return array<string, array{string}>
      */
     public static function unparseableSuccessBodies(): array
@@ -224,9 +324,15 @@ class OfrepProviderTest extends TestCase
             'empty' => [''],
             'json list' => ['[1,2]'],
             'json scalar' => ['true'],
+            'empty object' => ['{}'],
+            'missing key' => ['{"value":true,"reason":"STATIC"}'],
+            'key not a string' => ['{"key":1,"value":true,"reason":"STATIC"}'],
+            'missing reason' => ['{"key":"flag","value":true}'],
+            'null reason' => ['{"key":"flag","value":true,"reason":null}'],
             'reason not a string' => ['{"key":"flag","value":true,"reason":5}'],
             'variant not a string' => ['{"key":"flag","value":true,"reason":"STATIC","variant":1}'],
             'metadata not an object' => ['{"key":"flag","value":true,"reason":"STATIC","metadata":"x"}'],
+            'metadata is an array' => ['{"key":"flag","value":true,"reason":"STATIC","metadata":["x"]}'],
         ];
     }
 
@@ -241,10 +347,12 @@ class OfrepProviderTest extends TestCase
 
     public function testSuccessStatusWithErrorCodeIsTreatedAsFailure(): void
     {
-        $details = $this->provider(self::json(200, ['key' => 'flag', 'errorCode' => 'TARGETING_KEY_MISSING']))
+        $details = $this->provider(self::json(200, ['key' => 'flag', 'errorCode' => 'TARGETING_KEY_MISSING', 'errorDetails' => 'no key', 'metadata' => ['m' => 1]]))
             ->resolveBooleanValue('flag', true);
 
-        $this->assertError($details, ErrorCode::TARGETING_KEY_MISSING());
+        $this->assertTrue($details->getValue());
+        $this->assertError($details, ErrorCode::TARGETING_KEY_MISSING(), 'no key');
+        $this->assertSame(['m' => 1], $details->getMetadata());
     }
 
     public function testNetworkErrorIsGeneral(): void
@@ -261,7 +369,7 @@ class OfrepProviderTest extends TestCase
     public function testRateLimitedRequestsAreNotSentAgain(): void
     {
         $http = new RecordingHttpClient(new Response(429, ['Retry-After' => '3600']));
-        $provider = new OfrepProvider(new OfrepConfig('https://flags.example.com', httpClient: $http));
+        $provider = new OfrepProvider(new OfrepConfig('https://flags.example.com', httpClient: $http, bulkEvaluation: false));
 
         $first = $provider->resolveBooleanValue('flag', true);
         $second = $provider->resolveStringValue('other-flag', 'default');
@@ -275,12 +383,49 @@ class OfrepProviderTest extends TestCase
     public function testDoesNotRequireTargetingKey(): void
     {
         $http = new RecordingHttpClient(self::success(true));
-        $provider = new OfrepProvider(new OfrepConfig('https://flags.example.com', httpClient: $http));
+        $provider = new OfrepProvider(new OfrepConfig('https://flags.example.com', httpClient: $http, bulkEvaluation: false));
 
         $details = $provider->resolveBooleanValue('flag', false);
 
         $this->assertTrue($details->getValue());
         $this->assertCount(1, $http->requests);
+    }
+
+    public function testBulkEvaluationResolvesEveryTypeFromOneRequest(): void
+    {
+        $flags = [
+            ['key' => 'bool', 'value' => true, 'reason' => 'STATIC'],
+            ['key' => 'int', 'value' => 3, 'reason' => 'STATIC'],
+            ['key' => 'object', 'value' => ['a' => 1], 'reason' => 'STATIC'],
+            ['key' => 'list', 'value' => [1, 2], 'reason' => 'STATIC'],
+        ];
+        $http = new RecordingHttpClient(self::json(200, ['flags' => $flags]));
+        $provider = new OfrepProvider(new OfrepConfig('https://flags.example.com', httpClient: $http));
+
+        $this->assertTrue($provider->resolveBooleanValue('bool', false)->getValue());
+        $this->assertSame(3, $provider->resolveIntegerValue('int', 1)->getValue());
+        $this->assertSame(['a' => 1], $provider->resolveObjectValue('object', [])->getValue());
+        $this->assertError($provider->resolveObjectValue('list', []), ErrorCode::TYPE_MISMATCH());
+        $this->assertError($provider->resolveStringValue('bool', 'x'), ErrorCode::TYPE_MISMATCH());
+        $this->assertError($provider->resolveStringValue('missing', 'x'), ErrorCode::FLAG_NOT_FOUND());
+
+        $this->assertCount(1, $http->requests);
+    }
+
+    public function testClearCacheFetchesFlagsAgain(): void
+    {
+        $http = new RecordingHttpClient(
+            self::json(200, ['flags' => [['key' => 'flag', 'value' => true, 'reason' => 'STATIC']]]),
+            self::json(200, ['flags' => [['key' => 'flag', 'value' => false, 'reason' => 'STATIC']]]),
+        );
+        $provider = new OfrepProvider(new OfrepConfig('https://flags.example.com', httpClient: $http));
+
+        $this->assertTrue($provider->resolveBooleanValue('flag', false)->getValue());
+        $this->assertTrue($provider->resolveBooleanValue('flag', false)->getValue());
+        $provider->clearCache();
+        $this->assertFalse($provider->resolveBooleanValue('flag', true)->getValue());
+
+        $this->assertCount(2, $http->requests);
     }
 
     public function testUnexpectedExceptionIsGeneral(): void
@@ -292,7 +437,7 @@ class OfrepProviderTest extends TestCase
                 throw new RuntimeException('boom');
             }
         };
-        $provider = new OfrepProvider(new OfrepConfig('https://flags.example.com', httpClient: $http));
+        $provider = new OfrepProvider(new OfrepConfig('https://flags.example.com', httpClient: $http, bulkEvaluation: false));
 
         $details = $provider->resolveBooleanValue('flag', true);
 
@@ -316,12 +461,21 @@ class OfrepProviderTest extends TestCase
         return new OfrepProvider(new OfrepConfig(
             'https://flags.example.com',
             httpClient: new RecordingHttpClient($response),
+            bulkEvaluation: false,
         ));
     }
 
-    private static function success(mixed $value): Response
+    private static function success(mixed $value, int $status = 200): Response
     {
-        return self::json(200, ['key' => 'flag', 'value' => $value, 'reason' => 'STATIC']);
+        return self::json($status, ['key' => 'flag', 'value' => $value, 'reason' => 'STATIC']);
+    }
+
+    /**
+     * A success response with a raw JSON value, for values json_encode() can't produce.
+     */
+    private static function raw(string $valueJson): Response
+    {
+        return new Response(200, [], '{"key":"flag","value":' . $valueJson . ',"reason":"STATIC"}');
     }
 
     /**

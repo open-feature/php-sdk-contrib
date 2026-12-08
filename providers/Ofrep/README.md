@@ -1,12 +1,12 @@
 # OpenFeature OFREP Provider for PHP
 
-An [OpenFeature](https://openfeature.dev) provider for any feature flag service that implements the
+An [OpenFeature](https://openfeature.dev) provider for feature flag services that implement the
 [OpenFeature Remote Evaluation Protocol (OFREP)](https://github.com/open-feature/protocol), such as
-[flagd](https://flagd.dev), [GO Feature Flag](https://gofeatureflag.org) or [Flipt](https://www.flipt.io).
+[flagd](https://flagd.dev), [GO Feature Flag](https://gofeatureflag.org) and [Flipt](https://www.flipt.io).
 
-PHP is a server-side SDK, so this provider follows the OFREP
-[server-side (dynamic context) provider guideline](https://github.com/open-feature/protocol/blob/main/guideline/dynamic-context-provider.md).
-Every flag evaluation is a single `POST {baseUrl}/ofrep/v1/evaluate/flags/{key}` request that carries the evaluation context. Nothing is cached.
+> [!IMPORTANT]
+> Server-Sent Events (SSE) and polling are not supported. PHP is stateless: each request starts with a new provider,
+> so there is no long-lived cache to keep up to date.
 
 ## Installation
 
@@ -37,45 +37,95 @@ $enabled = $client->getBooleanValue(
 );
 ```
 
+## Evaluation modes
+
+### Bulk (default)
+
+The first evaluation for a context calls `POST /ofrep/v1/evaluate/flags`, which returns every flag. The provider caches
+the result, and later evaluations with the same context use the cache. A page that checks ten flags for one user makes
+one request. Each distinct context gets its own cache entry.
+
+The cache lasts as long as the provider. Under PHP-FPM that is one request. In long-running workers such as Swoole or
+RoadRunner, either call `$provider->clearCache()` at the start of each request, or set `cacheTtl`. When an entry expires,
+the provider sends its `ETag` in `If-None-Match`, and a `304` keeps the cached flags.
+
+### Single flag
+
+With `bulkEvaluation: false`, each evaluation calls `POST /ofrep/v1/evaluate/flags/{key}` and nothing is cached. Use this
+if the service has no bulk endpoint, or if evaluating every flag is expensive.
+
 ## Configuration
 
-All options are named constructor arguments of `OfrepConfig`. An invalid configuration throws
-`OpenFeature\Providers\Ofrep\exception\InvalidConfigException`.
+`OfrepConfig` takes named arguments. Invalid values throw `OpenFeature\Providers\Ofrep\exception\InvalidConfigException`.
 
-| Option           | Type                               | Default          | Description                                                                                                                 |
-|------------------|------------------------------------|------------------|-----------------------------------------------------------------------------------------------------------------------------|
-| `baseUrl`        | `string`                           | required         | Base URL of the OFREP service, without `/ofrep`. Must be `http` or `https`. It may include a path prefix.                     |
-| `headers`        | `array<string, string>`            | `[]`             | Static headers sent with every request.                                                                                     |
-| `headersFactory` | `callable(): array<string,string>` | `null`           | Called before every request. The headers it returns override static headers of the same name. Use it for rotating tokens.  |
-| `timeout`        | `float` (seconds)                  | `10.0`           | Request and connect timeout for the default Guzzle client.                                                                  |
-| `bearerToken`    | `string`                           | `null`           | Sent as `Authorization: Bearer <token>`.                                                                                    |
-| `apiKey`         | `string`                           | `null`           | Sent as `X-API-Key: <key>`.                                                                                                 |
-| `httpClient`     | PSR-18 `ClientInterface`           | Guzzle           | Custom HTTP client. **The `timeout` option does not apply to a custom client**, so configure the timeout on the client itself. |
-| `requestFactory` | PSR-17 `RequestFactoryInterface`   | Guzzle           | Custom request factory.                                                                                                     |
-| `streamFactory`  | PSR-17 `StreamFactoryInterface`    | Guzzle           | Custom stream factory.                                                                                                      |
+| Option                | Type                               | Default  | Description                                                                             |
+|-----------------------|------------------------------------|----------|-----------------------------------------------------------------------------------------|
+| `baseUrl`             | `string`                           | required | URL of the service, without `/ofrep`. `http` or `https`, no query string or fragment.   |
+| `headers`             | `array<string, string>`            | `[]`     | Headers sent with every request.                                                        |
+| `headersFactory`      | `callable(): array<string,string>` | `null`   | Called before each request. Its headers override `headers`. Use it for rotating tokens. |
+| `timeout`             | `float` (seconds)                  | `10.0`   | Request and connect timeout. Only applies to the default Guzzle client.                 |
+| `bearerToken`         | `string`                           | `null`   | Sent as `Authorization: Bearer <token>`.                                                |
+| `apiKey`              | `string`                           | `null`   | Sent as `X-API-Key: <key>`.                                                             |
+| `httpClient`          | PSR-18 `ClientInterface`           | Guzzle   | Custom HTTP client. Set its timeout yourself.                                           |
+| `requestFactory`      | PSR-17 `RequestFactoryInterface`   | Guzzle   | Custom request factory.                                                                 |
+| `streamFactory`       | PSR-17 `StreamFactoryInterface`    | Guzzle   | Custom stream factory.                                                                  |
+| `networkErrorBackoff` | `int` (seconds)                    | `5`      | How long to skip requests after a network failure. `0` turns it off.                    |
+| `bulkEvaluation`      | `bool`                             | `true`   | Use the bulk endpoint and cache the results.                                            |
+| `cacheTtl`            | `int` (seconds)                    | `0`      | How long a bulk result is cached. `0` means until the provider goes away.               |
+
+The 10 second default timeout comes from the OFREP spec. A hanging service can hold up a page for that long, so consider
+a lower value.
 
 ## Behavior
 
-- **Evaluation context:** the request body contains the context attributes and the `targetingKey`. `DateTime` values are sent
-  as RFC 3339 strings. The provider does not require a targeting key; when one is needed, the service reports `TARGETING_KEY_MISSING`.
-- **Types:** if the value's type does not match the requested flag type, the result is `TYPE_MISMATCH` and the default value.
-  Integer flags reject fractional numbers. Float flags accept whole numbers.
-- **Code defaults:** if a successful response has no `value`, the default value is returned with the service's reason, and no error is set.
-- **Flag metadata:** boolean, string and number metadata from the response is exposed on the evaluation details.
-- **Errors:** every error returns the default value with reason `ERROR`:
+### Evaluation context
 
-  | Response                         | Error code                                        |
-  |----------------------------------|---------------------------------------------------|
-  | `400`                            | the `errorCode` from the body (`GENERAL` if unknown) |
-  | `401`, `403`                     | `GENERAL`                                         |
-  | `404`                            | `FLAG_NOT_FOUND`                                  |
-  | `429`                            | `GENERAL` (see rate limiting)                     |
-  | other status, network failure    | `GENERAL`                                         |
-  | malformed `200` body             | `PARSE_ERROR`                                     |
+The request body contains the context attributes and the `targetingKey`. `DateTime` values are sent as RFC 3339 strings.
+The targeting key is optional and is sent as given, even when empty. If the service needs one, it returns
+`TARGETING_KEY_MISSING`.
 
-- **Rate limiting:** after a `429` with a `Retry-After` header, in seconds or as an HTTP date, the provider sends no
-  requests until that time. Evaluations made in the meantime return the default value. This state belongs to the provider instance.
-  Under PHP-FPM and similar runtimes, where each request builds a new provider, the state does not carry over between requests.
+### Types
+
+Values are checked against the types in the OFREP spec. A value of the wrong type returns `TYPE_MISMATCH` and the default.
+
+- Integer flags accept `3.0` but not `3.5`.
+- Float flags accept whole numbers.
+- Object flags accept JSON objects, not arrays such as `[1, 2]`. An empty `[]` counts as an empty object.
+
+A flag with no `value` returns the default value with the service's reason and no error.
+
+### Errors
+
+Errors return the default value with reason `ERROR`.
+
+| Response                                | Error code                              |
+|-----------------------------------------|-----------------------------------------|
+| `400`                                   | `errorCode` from the body, or `GENERAL` |
+| bulk item with an `errorCode`           | `errorCode` from the item, or `GENERAL` |
+| flag missing from a bulk response       | `FLAG_NOT_FOUND`                        |
+| `404`, single flag                      | `FLAG_NOT_FOUND`                        |
+| `404`, bulk (no bulk endpoint)          | `GENERAL`                               |
+| `401`, `403`, `429`, other statuses     | `GENERAL`                               |
+| network failure                         | `GENERAL`                               |
+| flag without a string `key` or `reason` | `PARSE_ERROR`                           |
+
+`errorDetails` and `metadata` from an error body are kept. A bad item in a bulk response only affects its own flag.
+
+A failed bulk request is cached, so the other flags for that context fail without another request. Rate limits and
+network failures are not cached.
+
+### Rate limiting
+
+After a `429`, the provider skips requests until the `Retry-After` time and returns the default value. The header can be
+seconds, an RFC 3339 date or an HTTP date. Other values are ignored.
+
+### Network failures
+
+After a timeout or connection error, the provider skips requests for `networkErrorBackoff` seconds and returns the
+default value straight away. A service that is down costs one timeout, not one per flag. This is not part of the OFREP
+spec.
+
+Neither back-off waits or retries, and both last only as long as the provider.
 
 ## Development
 

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace OpenFeature\Providers\Ofrep\internal;
 
 use Closure;
+use DateTimeImmutable;
+use DateTimeZone;
 use GuzzleHttp\Client as GuzzleClient;
 use GuzzleHttp\Psr7\HttpFactory;
 use JsonException;
@@ -13,18 +15,21 @@ use OpenFeature\Providers\Ofrep\exception\OfrepException;
 use OpenFeature\Providers\Ofrep\exception\RateLimitedException;
 use OpenFeature\interfaces\flags\EvaluationContext;
 use OpenFeature\interfaces\provider\ErrorCode;
-use OpenFeature\interfaces\provider\Reason;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
+use Psr\Http\Client\NetworkExceptionInterface;
 use Psr\Http\Message\RequestFactoryInterface;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\StreamFactoryInterface;
 use Throwable;
 
+use function array_filter;
 use function array_is_list;
 use function array_key_exists;
+use function ceil;
 use function ctype_digit;
+use function gmdate;
 use function is_array;
 use function is_bool;
 use function is_float;
@@ -33,23 +38,25 @@ use function is_string;
 use function json_decode;
 use function rawurlencode;
 use function sprintf;
-use function strtotime;
 use function time;
 use function trim;
 
+use const DATE_RFC3339;
 use const JSON_THROW_ON_ERROR;
+use const PHP_INT_MAX;
 
 /**
- * Sends single-flag OFREP evaluation requests and maps the responses.
+ * Sends OFREP requests and maps the responses. Holds the bulk cache and back-off state for one provider.
  *
- * Holds the rate-limit state for one provider instance: after a 429 with a
- * `Retry-After` header, no request is sent until that time has passed.
- *
- * Internal to this package: not part of the public API and may change without notice.
+ * Not part of the public API.
  */
 final class OfrepClient
 {
-    private const EVALUATE_PATH = '/ofrep/v1/evaluate/flags/';
+    private const BULK_PATH = '/ofrep/v1/evaluate/flags';
+    private const FLAG_PATH = '/ofrep/v1/evaluate/flags/';
+
+    /** RFC 3339 with and without fractional seconds, and HTTP-date. */
+    private const RETRY_AFTER_DATE_FORMATS = ['!' . DATE_RFC3339, '!Y-m-d\TH:i:s.uP', '!D, d M Y H:i:s \G\M\T'];
 
     private readonly ClientInterface $httpClient;
     private readonly RequestFactoryInterface $requestFactory;
@@ -58,8 +65,18 @@ final class OfrepClient
     /** @var Closure(): int */
     private readonly Closure $clock;
 
-    /** Unix timestamp before which no request is sent. */
+    /** Unix time before which no request is sent, set by a 429. */
     private ?int $retryAfter = null;
+
+    /** Unix time before which no request is sent, set by a network failure. */
+    private ?int $networkBackoffUntil = null;
+
+    /**
+     * Bulk evaluations keyed by request body, so one entry per context.
+     *
+     * @var array<string, array{fetchedAt: int, etag: string, flags: array<string, array<array-key, mixed>>, failure: OfrepException|null}>
+     */
+    private array $bulkCache = [];
 
     /**
      * @param (Closure(): int)|null $clock Returns the current Unix time. Defaults to {@see time()}.
@@ -85,58 +102,147 @@ final class OfrepClient
             throw new OfrepException(ErrorCode::FLAG_NOT_FOUND(), 'Flag key must not be empty');
         }
 
-        $this->checkRateLimit();
+        $body = self::requestBody($context);
 
-        $request = $this->buildRequest($flagKey, $context);
-
-        try {
-            $response = $this->httpClient->sendRequest($request);
-        } catch (ClientExceptionInterface $e) {
-            throw new OfrepException(ErrorCode::GENERAL(), 'OFREP request failed: ' . $e->getMessage(), [], $e);
+        if (!$this->config->isBulkEvaluation()) {
+            return $this->handleResponse($flagKey, $this->send(self::FLAG_PATH . rawurlencode($flagKey), $body));
         }
 
-        return $this->handleResponse($flagKey, $response);
+        $flags = $this->bulkEvaluation($body);
+        if (!isset($flags[$flagKey])) {
+            throw new OfrepException(ErrorCode::FLAG_NOT_FOUND(), sprintf('Flag "%s" not found', $flagKey));
+        }
+
+        return $this->parseEvaluation($flagKey, $flags[$flagKey]);
     }
 
     /**
-     * @throws RateLimitedException
+     * Clears cached bulk evaluations.
      */
-    private function checkRateLimit(): void
+    public function clearCache(): void
     {
-        if ($this->retryAfter === null) {
-            return;
+        $this->bulkCache = [];
+    }
+
+    /**
+     * @return array<string, array<array-key, mixed>> Flag evaluations by key.
+     *
+     * @throws OfrepException
+     */
+    private function bulkEvaluation(string $body): array
+    {
+        $now = ($this->clock)();
+        $ttl = $this->config->getCacheTtl();
+        $cached = $this->bulkCache[$body] ?? null;
+
+        if ($cached !== null && ($ttl === 0 || $now < $cached['fetchedAt'] + $ttl)) {
+            if ($cached['failure'] !== null) {
+                throw $cached['failure'];
+            }
+
+            return $cached['flags'];
         }
 
-        if (($this->clock)() < $this->retryAfter) {
-            throw new RateLimitedException($this->retryAfter);
+        $etag = $cached['etag'] ?? '';
+        $response = $this->send(self::BULK_PATH, $body, $etag === '' ? [] : ['If-None-Match' => $etag]);
+
+        if ($ttl > 0) {
+            // Prune so expired entries don't build up in long-running workers.
+            $this->bulkCache = array_filter($this->bulkCache, static fn (array $entry): bool => $now < $entry['fetchedAt'] + $ttl);
         }
 
-        $this->retryAfter = null;
+        if ($cached !== null && $etag !== '' && $response->getStatusCode() === 304) {
+            $flags = $cached['flags'];
+        } else {
+            try {
+                $flags = $this->handleBulkResponse($response);
+            } catch (RateLimitedException $e) {
+                // Not cached: Retry-After decides when to try again.
+                throw $e;
+            } catch (OfrepException $e) {
+                // Cache the failure so the context isn't retried on every evaluation.
+                $this->bulkCache[$body] = ['fetchedAt' => $now, 'etag' => '', 'flags' => [], 'failure' => $e];
+
+                throw $e;
+            }
+            $etag = $response->getHeaderLine('ETag');
+        }
+
+        $this->bulkCache[$body] = ['fetchedAt' => $now, 'etag' => $etag, 'flags' => $flags, 'failure' => null];
+
+        return $flags;
     }
 
     /**
      * @throws OfrepException
      */
-    private function buildRequest(string $flagKey, ?EvaluationContext $context): RequestInterface
+    private static function requestBody(?EvaluationContext $context): string
     {
         try {
-            $body = ContextSerializer::toRequestBody($context);
+            return ContextSerializer::toRequestBody($context);
         } catch (JsonException $e) {
             throw new OfrepException(ErrorCode::INVALID_CONTEXT(), 'Evaluation context cannot be encoded as JSON: ' . $e->getMessage(), [], $e);
         }
+    }
 
-        $url = $this->config->getBaseUrl() . self::EVALUATE_PATH . rawurlencode($flagKey);
+    /**
+     * @param array<string, string> $extraHeaders
+     *
+     * @throws OfrepException
+     */
+    private function send(string $path, string $body, array $extraHeaders = []): ResponseInterface
+    {
+        $this->checkBackoff();
 
-        $request = $this->requestFactory->createRequest('POST', $url)
+        $request = $this->buildRequest($path, $body, $extraHeaders);
+
+        try {
+            return $this->httpClient->sendRequest($request);
+        } catch (ClientExceptionInterface $e) {
+            // Back off so a service that is down doesn't cost a timeout per evaluation.
+            if ($e instanceof NetworkExceptionInterface && $this->config->getNetworkErrorBackoff() > 0) {
+                $this->networkBackoffUntil = ($this->clock)() + $this->config->getNetworkErrorBackoff();
+            }
+
+            throw new OfrepException(ErrorCode::GENERAL(), 'OFREP request failed: ' . $e->getMessage(), [], $e);
+        }
+    }
+
+    /**
+     * @throws OfrepException
+     */
+    private function checkBackoff(): void
+    {
+        $now = ($this->clock)();
+
+        if ($this->retryAfter !== null && $now < $this->retryAfter) {
+            throw new RateLimitedException($this->retryAfter);
+        }
+        $this->retryAfter = null;
+
+        if ($this->networkBackoffUntil !== null && $now < $this->networkBackoffUntil) {
+            throw new OfrepException(ErrorCode::GENERAL(), sprintf(
+                'Not calling the OFREP service until %s after a network failure',
+                gmdate(DATE_RFC3339, $this->networkBackoffUntil),
+            ));
+        }
+        $this->networkBackoffUntil = null;
+    }
+
+    /**
+     * @param array<string, string> $extraHeaders
+     *
+     * @throws OfrepException
+     */
+    private function buildRequest(string $path, string $body, array $extraHeaders): RequestInterface
+    {
+        $request = $this->requestFactory->createRequest('POST', $this->config->getBaseUrl() . $path)
             ->withHeader('Content-Type', 'application/json')
             ->withHeader('Accept', 'application/json')
             ->withBody($this->streamFactory->createStream($body));
 
-        // withHeader() replaces case-insensitively, so later sources override earlier ones.
-        foreach ($this->config->getHeaders() as $name => $value) {
-            $request = $request->withHeader($name, $value);
-        }
-        foreach ($this->resolveDynamicHeaders() as $name => $value) {
+        // withHeader() is case-insensitive, so later headers win.
+        foreach ([...$this->config->getHeaders(), ...$this->resolveDynamicHeaders(), ...$extraHeaders] as $name => $value) {
             $request = $request->withHeader($name, $value);
         }
 
@@ -178,129 +284,200 @@ final class OfrepClient
     }
 
     /**
+     * Maps a single-flag response.
+     *
      * @throws OfrepException
      */
     private function handleResponse(string $flagKey, ResponseInterface $response): EvaluationSuccess
     {
-        $status = $response->getStatusCode();
-
-        switch ($status) {
-            case 200:
-                return $this->parseSuccess($flagKey, (string) $response->getBody());
-            case 400:
-                throw $this->evaluationFailure($response, ErrorCode::GENERAL(), 'Flag evaluation failed (HTTP 400)');
-            case 401:
-            case 403:
-                throw new OfrepException(ErrorCode::GENERAL(), sprintf('Unauthorized by the OFREP service (HTTP %d)', $status));
-            case 404:
-                throw $this->evaluationFailure($response, ErrorCode::FLAG_NOT_FOUND(), sprintf('Flag "%s" not found', $flagKey));
-            case 429:
-                $this->retryAfter = $this->parseRetryAfter($response->getHeaderLine('Retry-After'));
-
-                throw new RateLimitedException($this->retryAfter);
-            default:
-                /** @var mixed $details */
-                $details = $this->decodeObject((string) $response->getBody())['errorDetails'] ?? null;
-                $message = sprintf('Unexpected response from the OFREP service (HTTP %d)', $status);
-                if (is_string($details) && $details !== '') {
-                    $message .= ': ' . $details;
-                }
-
-                throw new OfrepException(ErrorCode::GENERAL(), $message);
-        }
+        return match ($response->getStatusCode()) {
+            200 => $this->parseEvaluation($flagKey, self::decodeObject((string) $response->getBody()) ?? throw self::parseError($flagKey, 'expected a JSON object')),
+            400 => throw self::failure(self::bodyFields($response), null, 'Flag evaluation failed (HTTP 400)'),
+            // Always FLAG_NOT_FOUND, whatever the body says.
+            404 => throw self::failure(self::bodyFields($response), ErrorCode::FLAG_NOT_FOUND(), sprintf('Flag "%s" not found', $flagKey)),
+            default => throw $this->otherFailure($response),
+        };
     }
 
     /**
+     * Maps a bulk response.
+     *
+     * @return array<string, array<array-key, mixed>> The flag evaluations by flag key.
+     *
      * @throws OfrepException
      */
-    private function parseSuccess(string $flagKey, string $body): EvaluationSuccess
+    private function handleBulkResponse(ResponseInterface $response): array
     {
-        $data = $this->decodeObject($body);
-        if ($data === null) {
-            throw new OfrepException(ErrorCode::PARSE_ERROR(), sprintf('Invalid OFREP response for flag "%s": expected a JSON object', $flagKey));
+        return match ($response->getStatusCode()) {
+            200 => self::parseBulkSuccess((string) $response->getBody()),
+            400 => throw self::failure(self::bodyFields($response), null, 'Bulk flag evaluation failed (HTTP 400)'),
+            404 => throw new OfrepException(ErrorCode::GENERAL(), 'The OFREP service has no bulk evaluation endpoint (HTTP 404); set bulkEvaluation to false'),
+            default => throw $this->otherFailure($response),
+        };
+    }
+
+    /**
+     * Handles statuses that mean the same for single-flag and bulk requests.
+     */
+    private function otherFailure(ResponseInterface $response): OfrepException
+    {
+        $status = $response->getStatusCode();
+
+        if ($status === 401 || $status === 403) {
+            return new OfrepException(ErrorCode::GENERAL(), sprintf('Unauthorized by the OFREP service (HTTP %d)', $status));
         }
 
-        // Not defined by the spec for single-flag 200 responses, but some services send it.
-        if (isset($data['errorCode'])) {
-            throw $this->failureFromData($data, ErrorCode::GENERAL(), sprintf('Flag "%s" evaluation failed', $flagKey));
+        if ($status === 429) {
+            $this->retryAfter = $this->parseRetryAfter($response->getHeaderLine('Retry-After'));
+
+            return new RateLimitedException($this->retryAfter);
         }
 
-        $reason = $data['reason'] ?? Reason::UNKNOWN;
+        /** @var mixed $details */
+        $details = self::bodyFields($response)['errorDetails'] ?? null;
+        $message = sprintf('Unexpected response from the OFREP service (HTTP %d)', $status);
+        if (is_string($details) && $details !== '') {
+            $message .= ': ' . $details;
+        }
+
+        return new OfrepException(ErrorCode::GENERAL(), $message);
+    }
+
+    /**
+     * Indexes bulk response items by flag key. Items are validated when their flag is evaluated, so a bad item
+     * only affects its own flag. Items without a string key are skipped.
+     *
+     * @return array<string, array<array-key, mixed>>
+     *
+     * @throws OfrepException
+     */
+    private static function parseBulkSuccess(string $body): array
+    {
+        $flags = self::decodeObject($body)['flags'] ?? null;
+        if (!is_array($flags) || !array_is_list($flags)) {
+            throw new OfrepException(ErrorCode::PARSE_ERROR(), 'Invalid OFREP bulk response: flags is required and must be an array');
+        }
+
+        $byKey = [];
+        /** @var mixed $flag */
+        foreach ($flags as $flag) {
+            if (self::isJsonObject($flag) && isset($flag['key']) && is_string($flag['key'])) {
+                $byKey[$flag['key']] = $flag;
+            }
+        }
+
+        return $byKey;
+    }
+
+    /**
+     * Maps a single-flag response body or a bulk response item.
+     *
+     * @param array<array-key, mixed> $fields
+     *
+     * @throws OfrepException
+     */
+    private function parseEvaluation(string $flagKey, array $fields): EvaluationSuccess
+    {
+        // Bulk failure items have an errorCode. A single-flag 200 shouldn't, but treat it as an error if it does.
+        if (isset($fields['errorCode'])) {
+            throw self::failure($fields, null, sprintf('Flag "%s" evaluation failed', $flagKey));
+        }
+
+        if (!isset($fields['key']) || !is_string($fields['key'])) {
+            throw self::parseError($flagKey, 'key is required and must be a string');
+        }
+
+        $reason = $fields['reason'] ?? null;
         if (!is_string($reason)) {
-            throw new OfrepException(ErrorCode::PARSE_ERROR(), sprintf('Invalid OFREP response for flag "%s": reason must be a string', $flagKey));
+            throw self::parseError($flagKey, 'reason is required and must be a string');
         }
 
-        $variant = $data['variant'] ?? null;
+        $variant = $fields['variant'] ?? null;
         if ($variant !== null && !is_string($variant)) {
-            throw new OfrepException(ErrorCode::PARSE_ERROR(), sprintf('Invalid OFREP response for flag "%s": variant must be a string', $flagKey));
+            throw self::parseError($flagKey, 'variant must be a string');
         }
 
-        $metadata = $data['metadata'] ?? null;
-        if ($metadata !== null && !is_array($metadata)) {
-            throw new OfrepException(ErrorCode::PARSE_ERROR(), sprintf('Invalid OFREP response for flag "%s": metadata must be an object', $flagKey));
+        $metadata = $fields['metadata'] ?? null;
+        if ($metadata !== null && !self::isJsonObject($metadata)) {
+            throw self::parseError($flagKey, 'metadata must be an object');
         }
 
         return new EvaluationSuccess(
-            hasValue: array_key_exists('value', $data),
-            value: $data['value'] ?? null,
+            hasValue: array_key_exists('value', $fields),
+            value: $fields['value'] ?? null,
             reason: $reason,
             variant: $variant,
             metadata: self::filterMetadata($metadata),
         );
     }
 
-    private function evaluationFailure(ResponseInterface $response, ErrorCode $fallbackCode, string $fallbackMessage): OfrepException
+    private static function parseError(string $flagKey, string $problem): OfrepException
     {
-        $data = $this->decodeObject((string) $response->getBody());
-
-        return $this->failureFromData($data ?? [], $fallbackCode, $fallbackMessage);
+        return new OfrepException(ErrorCode::PARSE_ERROR(), sprintf('Invalid OFREP response for flag "%s": %s', $flagKey, $problem));
     }
 
     /**
-     * @param array<array-key, mixed> $data
+     * @return array<array-key, mixed> The fields of the JSON object body, or an empty array if the body is not one.
      */
-    private function failureFromData(array $data, ErrorCode $fallbackCode, string $fallbackMessage): OfrepException
+    private static function bodyFields(ResponseInterface $response): array
     {
-        $code = isset($data['errorCode']) && is_string($data['errorCode'])
-            ? self::mapErrorCode($data['errorCode'])
-            : $fallbackCode;
-
-        /** @var mixed $details */
-        $details = $data['errorDetails'] ?? null;
-        $message = is_string($details) && $details !== '' ? $details : $fallbackMessage;
-
-        /** @var mixed $metadata */
-        $metadata = $data['metadata'] ?? null;
-
-        return new OfrepException($code, $message, self::filterMetadata(is_array($metadata) ? $metadata : null));
+        return self::decodeObject((string) $response->getBody()) ?? [];
     }
 
     /**
      * @return array<array-key, mixed>|null The decoded JSON object, or null if the body is not one.
      */
-    private function decodeObject(string $body): ?array
+    private static function decodeObject(string $body): ?array
     {
-        if (trim($body) === '') {
-            return null;
-        }
-
         try {
+            /** @var mixed $data */
             $data = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
         } catch (JsonException) {
             return null;
         }
 
-        if (!is_array($data) || ($data !== [] && array_is_list($data))) {
-            return null;
-        }
-
-        return $data;
+        return self::isJsonObject($data) ? $data : null;
     }
 
     /**
-     * Parses a `Retry-After` value given either as delay-seconds or as an HTTP-date.
+     * Whether a decoded value was a JSON object. `[]` and `{}` decode the same, so both count.
      *
-     * @return int|null Unix timestamp, or null when the header is absent or unparseable (no back-off is applied).
+     * @phpstan-assert-if-true array<array-key, mixed> $value
+     */
+    public static function isJsonObject(mixed $value): bool
+    {
+        return is_array($value) && ($value === [] || !array_is_list($value));
+    }
+
+    /**
+     * Builds the exception for an error response body.
+     *
+     * @param array<array-key, mixed> $fields
+     * @param ErrorCode|null $code Error code to use, or null to read it from the body.
+     */
+    private static function failure(array $fields, ?ErrorCode $code, string $fallbackMessage): OfrepException
+    {
+        if ($code === null) {
+            /** @var mixed $errorCode */
+            $errorCode = $fields['errorCode'] ?? null;
+            // isValid() is strict, so non-string codes fall back to GENERAL.
+            $code = ErrorCode::isValid($errorCode) ? ErrorCode::from($errorCode) : ErrorCode::GENERAL();
+        }
+
+        /** @var mixed $details */
+        $details = $fields['errorDetails'] ?? null;
+        $message = is_string($details) && $details !== '' ? $details : $fallbackMessage;
+
+        /** @var mixed $metadata */
+        $metadata = $fields['metadata'] ?? null;
+
+        return new OfrepException($code, $message, self::filterMetadata(self::isJsonObject($metadata) ? $metadata : null));
+    }
+
+    /**
+     * Parses `Retry-After` given as seconds, an RFC 3339 date or an HTTP-date.
+     *
+     * @return int|null Unix time, or null if the header is missing or invalid.
      */
     private function parseRetryAfter(string $header): ?int
     {
@@ -310,29 +487,27 @@ final class OfrepClient
         }
 
         if (ctype_digit($header)) {
-            return ($this->clock)() + (int) $header;
+            $now = ($this->clock)();
+            // Clamp so huge values don't overflow to float.
+            $seconds = (int) $header;
+
+            return $seconds > PHP_INT_MAX - $now ? PHP_INT_MAX : $now + $seconds;
         }
 
-        $timestamp = strtotime($header);
+        foreach (self::RETRY_AFTER_DATE_FORMATS as $format) {
+            $date = DateTimeImmutable::createFromFormat($format, $header, new DateTimeZone('UTC'));
+            // getLastErrors() returns an array when an invalid date such as 30 Feb was rolled over.
+            if ($date !== false && !is_array(DateTimeImmutable::getLastErrors())) {
+                // Round fractional seconds up.
+                return (int) ceil((float) $date->format('U.u'));
+            }
+        }
 
-        return $timestamp === false ? null : $timestamp;
-    }
-
-    private static function mapErrorCode(string $errorCode): ErrorCode
-    {
-        return match ($errorCode) {
-            'PROVIDER_NOT_READY' => ErrorCode::PROVIDER_NOT_READY(),
-            'FLAG_NOT_FOUND' => ErrorCode::FLAG_NOT_FOUND(),
-            'PARSE_ERROR' => ErrorCode::PARSE_ERROR(),
-            'TYPE_MISMATCH' => ErrorCode::TYPE_MISMATCH(),
-            'TARGETING_KEY_MISSING' => ErrorCode::TARGETING_KEY_MISSING(),
-            'INVALID_CONTEXT' => ErrorCode::INVALID_CONTEXT(),
-            default => ErrorCode::GENERAL(),
-        };
+        return null;
     }
 
     /**
-     * Keeps only the entries the spec allows: string keys with boolean, string or number values.
+     * Keeps string keys with bool, string or number values, as the spec allows.
      *
      * @param array<array-key, mixed>|null $metadata
      *

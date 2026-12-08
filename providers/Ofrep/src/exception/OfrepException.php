@@ -9,10 +9,8 @@ use OpenFeature\interfaces\provider\ErrorCode;
 use Throwable;
 
 /**
- * An evaluation failure, carrying the OpenFeature error code to report.
- *
- * The provider never lets this escape a resolve call; it is converted into a
- * resolution error and the caller's default value is returned instead.
+ * An evaluation failure and the OpenFeature error code to report. The provider turns it into a
+ * resolution error, so it never reaches the caller.
  */
 class OfrepException extends Exception
 {

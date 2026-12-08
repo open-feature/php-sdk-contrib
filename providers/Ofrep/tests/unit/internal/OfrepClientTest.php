@@ -6,7 +6,11 @@ namespace OpenFeature\Providers\Ofrep\Test\unit\internal;
 
 use DateTimeImmutable;
 use DateTimeZone;
+use GuzzleHttp\Client as GuzzleClient;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
+use GuzzleHttp\Psr7\Utils;
 use OpenFeature\Providers\Ofrep\OfrepConfig;
 use OpenFeature\Providers\Ofrep\Test\unit\RecordingHttpClient;
 use OpenFeature\Providers\Ofrep\exception\OfrepException;
@@ -15,13 +19,21 @@ use OpenFeature\Providers\Ofrep\internal\OfrepClient;
 use OpenFeature\implementation\flags\Attributes;
 use OpenFeature\implementation\flags\EvaluationContext;
 use OpenFeature\interfaces\provider\ErrorCode;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Psr\Http\Client\ClientExceptionInterface;
+use Psr\Http\Message\RequestFactoryInterface;
+use Psr\Http\Message\StreamFactoryInterface;
+use ReflectionProperty;
 use RuntimeException;
 
 use function gmdate;
+use function json_decode;
 use function json_encode;
 
+use const DATE_RFC3339;
 use const NAN;
+use const PHP_INT_MAX;
 
 class OfrepClientTest extends TestCase
 {
@@ -32,7 +44,7 @@ class OfrepClientTest extends TestCase
     public function testBuildsEvaluationRequest(): void
     {
         $http = new RecordingHttpClient(self::ok());
-        $client = $this->client($http, new OfrepConfig('https://flags.example.com/api/'));
+        $client = $this->client($http, ['baseUrl' => 'https://flags.example.com/api/']);
 
         $client->evaluate('my flag/x', new EvaluationContext('user-1', new Attributes([
             'email' => 'user@example.com',
@@ -64,29 +76,126 @@ class OfrepClientTest extends TestCase
         $this->assertSame('{"context":{}}', (string) $http->requests[1]->getBody());
     }
 
-    public function testUnencodableContextIsInvalidContext(): void
+    public function testContextKeepsListsAndDateTimeOffsets(): void
+    {
+        $http = new RecordingHttpClient(self::ok());
+
+        $this->client($http)->evaluate('flag', new EvaluationContext(null, new Attributes([
+            'tags' => ['beta', 'internal'],
+            'seenAt' => new DateTimeImmutable('2026-01-02T03:04:05', new DateTimeZone('America/Toronto')),
+        ])));
+
+        $this->assertSame(
+            '{"context":{"tags":["beta","internal"],"seenAt":"2026-01-02T03:04:05.000-05:00"}}',
+            (string) $http->lastRequest()->getBody(),
+        );
+    }
+
+    /**
+     * @return array<string, array{EvaluationContext, array<string, mixed>}>
+     */
+    public static function targetingKeys(): array
+    {
+        return [
+            'empty key is sent as is' => [new EvaluationContext(''), ['targetingKey' => '']],
+            'context key wins over attribute' => [
+                new EvaluationContext('from-context', new Attributes(['targetingKey' => 'from-attribute'])),
+                ['targetingKey' => 'from-context'],
+            ],
+            'attribute used when there is no context key' => [
+                new EvaluationContext(null, new Attributes(['targetingKey' => 'from-attribute'])),
+                ['targetingKey' => 'from-attribute'],
+            ],
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $expectedContext
+     */
+    #[DataProvider('targetingKeys')]
+    public function testTargetingKey(EvaluationContext $context, array $expectedContext): void
+    {
+        $http = new RecordingHttpClient(self::ok());
+
+        $this->client($http)->evaluate('flag', $context);
+
+        $this->assertSame(['context' => $expectedContext], json_decode((string) $http->lastRequest()->getBody(), true));
+    }
+
+    /**
+     * @return array<string, array{mixed}>
+     */
+    public static function unencodableAttributes(): array
+    {
+        return [
+            'NAN' => [NAN],
+            'invalid UTF-8' => ["\xB1\x31"],
+        ];
+    }
+
+    #[DataProvider('unencodableAttributes')]
+    public function testUnencodableContextIsInvalidContext(mixed $value): void
     {
         $http = new RecordingHttpClient();
-        $client = $this->client($http);
 
-        try {
-            $client->evaluate('flag', new EvaluationContext('user-1', new Attributes(['bad' => NAN])));
-            $this->fail('Expected OfrepException');
-        } catch (OfrepException $e) {
-            $this->assertSame(ErrorCode::INVALID_CONTEXT()->getValue(), $e->getErrorCode()->getValue());
-        }
-
+        $this->assertFailure(
+            fn () => $this->client($http)->evaluate('flag', new EvaluationContext('user-1', new Attributes(['bad' => $value]))),
+            ErrorCode::INVALID_CONTEXT(),
+        );
         $this->assertCount(0, $http->requests);
+    }
+
+    public function testDefaultClientUsesConfiguredTimeout(): void
+    {
+        foreach ([[new OfrepConfig('https://flags.example.com'), 10.0], [new OfrepConfig('https://flags.example.com', timeout: 2.5), 2.5]] as [$config, $expected]) {
+            $httpClient = (new ReflectionProperty(OfrepClient::class, 'httpClient'))->getValue(new OfrepClient($config));
+
+            $this->assertInstanceOf(GuzzleClient::class, $httpClient);
+            $this->assertSame($expected, $httpClient->getConfig('timeout'));
+            $this->assertSame($expected, $httpClient->getConfig('connect_timeout'));
+        }
+    }
+
+    public function testUsesCustomRequestAndStreamFactories(): void
+    {
+        $requestFactory = $this->createMock(RequestFactoryInterface::class);
+        $requestFactory->expects($this->once())
+            ->method('createRequest')
+            ->with('POST', 'https://flags.example.com/ofrep/v1/evaluate/flags/flag')
+            ->willReturn(new Request('POST', 'https://flags.example.com/ofrep/v1/evaluate/flags/flag'));
+        $streamFactory = $this->createMock(StreamFactoryInterface::class);
+        $streamFactory->expects($this->once())
+            ->method('createStream')
+            ->with('{"context":{}}')
+            ->willReturn(Utils::streamFor('{"context":{}}'));
+        $http = new RecordingHttpClient(self::ok());
+
+        $this->client($http, ['requestFactory' => $requestFactory, 'streamFactory' => $streamFactory])->evaluate('flag', null);
+
+        $this->assertCount(1, $http->requests);
+    }
+
+    public function testCredentialsOverrideStaticHeadersCaseInsensitively(): void
+    {
+        $http = new RecordingHttpClient(self::ok());
+
+        $this->client($http, [
+            'headers' => ['authorization' => 'Basic abc', 'x-api-key' => 'old'],
+            'bearerToken' => 'secret-token',
+            'apiKey' => 'secret-key',
+        ])->evaluate('flag', null);
+
+        $this->assertSame(['Bearer secret-token'], $http->lastRequest()->getHeader('Authorization'));
+        $this->assertSame(['secret-key'], $http->lastRequest()->getHeader('X-API-Key'));
     }
 
     public function testFactoryHeadersOverrideStaticHeadersCaseInsensitively(): void
     {
         $http = new RecordingHttpClient(self::ok());
-        $client = $this->client($http, new OfrepConfig(
-            'https://flags.example.com',
-            headers: ['authorization' => 'Bearer static', 'X-Static' => 'kept'],
-            headersFactory: static fn (): array => ['Authorization' => 'Bearer rotated'],
-        ));
+        $client = $this->client($http, [
+            'headers' => ['authorization' => 'Bearer static', 'X-Static' => 'kept'],
+            'headersFactory' => static fn (): array => ['Authorization' => 'Bearer rotated'],
+        ]);
 
         $client->evaluate('flag', null);
 
@@ -95,49 +204,65 @@ class OfrepClientTest extends TestCase
         $this->assertSame('kept', $request->getHeaderLine('X-Static'));
     }
 
+    public function testHeadersFactoryIsCalledForEveryRequest(): void
+    {
+        $calls = 0;
+        $http = new RecordingHttpClient(self::ok(), self::ok());
+        $client = $this->client($http, [
+            'headersFactory' => static function () use (&$calls): array {
+                $calls++;
+
+                return ['Authorization' => 'Bearer token-' . $calls];
+            },
+        ]);
+
+        $client->evaluate('flag', null);
+        $client->evaluate('flag', null);
+
+        $this->assertSame('Bearer token-1', $http->requests[0]->getHeaderLine('Authorization'));
+        $this->assertSame('Bearer token-2', $http->requests[1]->getHeaderLine('Authorization'));
+    }
+
     public function testFailingHeadersFactoryIsGeneralError(): void
     {
         $http = new RecordingHttpClient();
-        $client = $this->client($http, new OfrepConfig(
-            'https://flags.example.com',
-            headersFactory: static fn (): array => throw new RuntimeException('vault unavailable'),
-        ));
+        $client = $this->client($http, [
+            'headersFactory' => static fn (): array => throw new RuntimeException('vault unavailable'),
+        ]);
 
-        try {
-            $client->evaluate('flag', null);
-            $this->fail('Expected OfrepException');
-        } catch (OfrepException $e) {
-            $this->assertSame(ErrorCode::GENERAL()->getValue(), $e->getErrorCode()->getValue());
-            $this->assertStringContainsString('vault unavailable', $e->getMessage());
-        }
-
+        $this->assertFailure(fn () => $client->evaluate('flag', null), ErrorCode::GENERAL(), 'vault unavailable');
         $this->assertCount(0, $http->requests);
     }
 
-    public function testInvalidHeadersFactoryResultIsGeneralError(): void
+    /**
+     * @return array<string, array{callable}>
+     */
+    public static function invalidHeadersFactories(): array
     {
-        $client = $this->client(new RecordingHttpClient(), new OfrepConfig(
-            'https://flags.example.com',
-            headersFactory: static fn (): array => ['X-Number' => 42],
-        ));
+        return [
+            'non-string value' => [static fn (): array => ['X-Number' => 42]],
+            'list' => [static fn (): array => ['Bearer token']],
+            'empty name' => [static fn (): array => ['' => 'value']],
+            'not an array' => [static fn (): string => 'Authorization: Bearer token'],
+        ];
+    }
 
-        $this->expectException(OfrepException::class);
-        $this->expectExceptionMessage('Headers factory must return an array of string headers');
+    #[DataProvider('invalidHeadersFactories')]
+    public function testInvalidHeadersFactoryResultIsGeneralError(callable $factory): void
+    {
+        $http = new RecordingHttpClient();
+        $client = $this->client($http, ['headersFactory' => $factory]);
 
-        $client->evaluate('flag', null);
+        $this->assertFailure(fn () => $client->evaluate('flag', null), ErrorCode::GENERAL(), 'Headers factory must return an array of string headers');
+        $this->assertCount(0, $http->requests);
     }
 
     public function testEmptyFlagKeyIsRejectedWithoutRequest(): void
     {
+        // An empty key would hit the bulk endpoint.
         $http = new RecordingHttpClient();
 
-        try {
-            $this->client($http)->evaluate('', null);
-            $this->fail('Expected OfrepException');
-        } catch (OfrepException $e) {
-            $this->assertSame(ErrorCode::FLAG_NOT_FOUND()->getValue(), $e->getErrorCode()->getValue());
-        }
-
+        $this->assertFailure(fn () => $this->client($http)->evaluate('', null), ErrorCode::FLAG_NOT_FOUND());
         $this->assertCount(0, $http->requests);
     }
 
@@ -150,36 +275,181 @@ class OfrepClientTest extends TestCase
 
         $this->now = self::NOW + 29;
         $this->assertRateLimited($client, self::NOW + 30);
-        $this->assertCount(1, $http->requests, 'No request is sent while rate limited');
+        $this->assertCount(1, $http->requests);
 
         $this->now = self::NOW + 30;
         $client->evaluate('flag', null);
-        $this->assertCount(2, $http->requests, 'Requests resume once Retry-After has passed');
+        $this->assertCount(2, $http->requests);
     }
 
-    public function testRetryAfterHttpDate(): void
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function retryAfterDates(): array
     {
-        $retryAt = self::NOW + 120;
-        $http = new RecordingHttpClient(new Response(429, ['Retry-After' => gmdate('D, d M Y H:i:s \G\M\T', $retryAt)]));
+        return [
+            'RFC 3339 UTC' => [gmdate('Y-m-d\TH:i:s\Z', self::NOW + 120), self::NOW + 120],
+            'RFC 3339 offset' => [gmdate('Y-m-d\TH:i:s', self::NOW + 120 + 7200) . '+02:00', self::NOW + 120],
+            'RFC 3339 fractional seconds round up' => [gmdate('Y-m-d\TH:i:s', self::NOW + 120) . '.25Z', self::NOW + 121],
+            'HTTP-date' => [gmdate('D, d M Y H:i:s \G\M\T', self::NOW + 120), self::NOW + 120],
+        ];
+    }
+
+    #[DataProvider('retryAfterDates')]
+    public function testRetryAfterDate(string $header, int $expected): void
+    {
+        $http = new RecordingHttpClient(new Response(429, ['Retry-After' => $header]));
         $client = $this->client($http);
 
-        $this->assertRateLimited($client, $retryAt);
+        $this->assertRateLimited($client, $expected);
 
-        $this->now = $retryAt - 1;
-        $this->assertRateLimited($client, $retryAt);
+        $this->now = $expected - 1;
+        $this->assertRateLimited($client, $expected);
+        $this->assertCount(1, $http->requests);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function invalidRetryAfterValues(): array
+    {
+        // strtotime() would accept all of these.
+        return [
+            'word' => ['soon'],
+            'weekday' => ['Monday'],
+            'relative date' => ['tomorrow'],
+            'relative time' => ['5 minutes'],
+            'negative number' => ['-5'],
+            'fraction' => ['1.5'],
+            'RFC 3339 invalid day' => ['2027-02-30T00:00:00Z'],
+            'RFC 3339 invalid hour' => ['2027-01-01T24:00:00Z'],
+            'RFC 3339 without offset' => ['2027-01-01T00:00:00'],
+            'HTTP-date invalid day' => ['Sun, 31 Feb 2027 00:00:00 GMT'],
+        ];
+    }
+
+    #[DataProvider('invalidRetryAfterValues')]
+    public function testInvalidRetryAfterDoesNotBlock(string $header): void
+    {
+        $http = new RecordingHttpClient(new Response(429, ['Retry-After' => $header]), self::ok());
+        $client = $this->client($http);
+
+        $this->assertRateLimited($client, null);
+        $client->evaluate('flag', null);
+
+        $this->assertCount(2, $http->requests);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function expiredRetryAfterValues(): array
+    {
+        return [
+            'zero seconds' => ['0'],
+            'date in the past' => [gmdate('D, d M Y H:i:s \G\M\T', self::NOW - 60)],
+        ];
+    }
+
+    #[DataProvider('expiredRetryAfterValues')]
+    public function testExpiredRetryAfterDoesNotBlock(string $header): void
+    {
+        $http = new RecordingHttpClient(new Response(429, ['Retry-After' => $header]), self::ok());
+        $client = $this->client($http);
+
+        $this->assertRateLimited($client);
+        $client->evaluate('flag', null);
+
+        $this->assertCount(2, $http->requests);
+    }
+
+    public function testHugeRetryAfterIsClamped(): void
+    {
+        $http = new RecordingHttpClient(new Response(429, ['Retry-After' => '99999999999999999999']));
+        $client = $this->client($http);
+
+        $this->assertRateLimited($client, PHP_INT_MAX);
+        $this->assertRateLimited($client, PHP_INT_MAX);
         $this->assertCount(1, $http->requests);
     }
 
     public function testRateLimitWithoutRetryAfterDoesNotBlock(): void
     {
-        $http = new RecordingHttpClient(new Response(429), new Response(429, ['Retry-After' => 'soon']), self::ok());
+        $http = new RecordingHttpClient(new Response(429), self::ok());
         $client = $this->client($http);
 
         $this->assertRateLimited($client, null);
+        $client->evaluate('flag', null);
+
+        $this->assertCount(2, $http->requests);
+    }
+
+    public function testRateLimitWithoutRetryAfterClearsExpiredBlock(): void
+    {
+        $http = new RecordingHttpClient(new Response(429, ['Retry-After' => '30']), new Response(429), self::ok());
+        $client = $this->client($http);
+
+        $this->assertRateLimited($client, self::NOW + 30);
+        $this->now = self::NOW + 30;
         $this->assertRateLimited($client, null);
         $client->evaluate('flag', null);
 
         $this->assertCount(3, $http->requests);
+    }
+
+    public function testNetworkFailureStopsRequestsDuringBackoff(): void
+    {
+        $http = new RecordingHttpClient(self::connectionRefused(), self::ok());
+        $client = $this->client($http);
+
+        $this->assertFailure(fn () => $client->evaluate('flag', null), ErrorCode::GENERAL(), 'OFREP request failed: connection refused');
+
+        $this->now = self::NOW + 4;
+        $this->assertFailure(fn () => $client->evaluate('other-flag', null), ErrorCode::GENERAL(), 'Not calling the OFREP service until ' . gmdate(DATE_RFC3339, self::NOW + 5));
+        $this->assertCount(1, $http->requests);
+
+        $this->now = self::NOW + 5;
+        $client->evaluate('flag', null);
+        $this->assertCount(2, $http->requests);
+    }
+
+    public function testCustomNetworkErrorBackoff(): void
+    {
+        $http = new RecordingHttpClient(self::connectionRefused(), self::ok());
+        $client = $this->client($http, ['networkErrorBackoff' => 2]);
+
+        $this->assertFailure(fn () => $client->evaluate('flag', null), ErrorCode::GENERAL());
+        $this->now = self::NOW + 1;
+        $this->assertFailure(fn () => $client->evaluate('flag', null), ErrorCode::GENERAL(), 'Not calling the OFREP service');
+
+        $this->now = self::NOW + 2;
+        $client->evaluate('flag', null);
+        $this->assertCount(2, $http->requests);
+    }
+
+    public function testZeroNetworkErrorBackoffDisablesIt(): void
+    {
+        $http = new RecordingHttpClient(self::connectionRefused(), self::connectionRefused());
+        $client = $this->client($http, ['networkErrorBackoff' => 0]);
+
+        $this->assertFailure(fn () => $client->evaluate('flag', null), ErrorCode::GENERAL(), 'OFREP request failed');
+        $this->assertFailure(fn () => $client->evaluate('flag', null), ErrorCode::GENERAL(), 'OFREP request failed');
+
+        $this->assertCount(2, $http->requests);
+    }
+
+    public function testClientErrorThatIsNotANetworkFailureDoesNotBackOff(): void
+    {
+        // e.g. a PSR-18 RequestExceptionInterface.
+        $error = new class ('invalid request') extends RuntimeException implements ClientExceptionInterface {
+        };
+        $http = new RecordingHttpClient($error, self::ok());
+        $client = $this->client($http);
+
+        $this->assertFailure(fn () => $client->evaluate('flag', null), ErrorCode::GENERAL(), 'OFREP request failed: invalid request');
+        $client->evaluate('flag', null);
+
+        $this->assertCount(2, $http->requests);
     }
 
     public function testParsesSuccessResponse(): void
@@ -201,42 +471,70 @@ class OfrepClientTest extends TestCase
         $this->assertSame(['team' => 'web', 'version' => 3, 'beta' => true, 'weight' => 0.5], $result->metadata);
     }
 
-    public function testSuccessWithoutValueOrOptionalFields(): void
+    public function testCodeDefaultWithoutOptionalFields(): void
     {
-        $http = new RecordingHttpClient(new Response(200, [], '{"key":"flag"}'));
+        $http = new RecordingHttpClient(new Response(200, [], '{"key":"flag","reason":"DEFAULT"}'));
 
         $result = $this->client($http)->evaluate('flag', null);
 
         $this->assertFalse($result->hasValue);
-        $this->assertSame('UNKNOWN', $result->reason);
+        $this->assertSame('DEFAULT', $result->reason);
         $this->assertNull($result->variant);
         $this->assertSame([], $result->metadata);
     }
 
-    private function assertRateLimited(OfrepClient $client, ?int $expectedRetryAfter): void
+    public function testNullOptionalFieldsAreTreatedAsAbsent(): void
+    {
+        $http = new RecordingHttpClient(new Response(200, [], '{"key":"flag","value":true,"reason":"STATIC","variant":null,"metadata":null}'));
+
+        $result = $this->client($http)->evaluate('flag', null);
+
+        $this->assertNull($result->variant);
+        $this->assertSame([], $result->metadata);
+    }
+
+    private function assertRateLimited(OfrepClient $client, int | false | null $expectedRetryAfter = false): void
     {
         try {
             $client->evaluate('flag', null);
             $this->fail('Expected RateLimitedException');
         } catch (RateLimitedException $e) {
             $this->assertSame(ErrorCode::GENERAL()->getValue(), $e->getErrorCode()->getValue());
-            $this->assertSame($expectedRetryAfter, $e->getRetryAfter());
+            if ($expectedRetryAfter !== false) {
+                $this->assertSame($expectedRetryAfter, $e->getRetryAfter());
+            }
         }
     }
 
-    private function client(RecordingHttpClient $http, ?OfrepConfig $config = null): OfrepClient
+    private function assertFailure(callable $evaluate, ErrorCode $expectedCode, ?string $messageContains = null): void
     {
-        $config ??= new OfrepConfig('https://flags.example.com');
+        try {
+            $evaluate();
+            $this->fail('Expected OfrepException');
+        } catch (OfrepException $e) {
+            $this->assertSame($expectedCode->getValue(), $e->getErrorCode()->getValue());
+            if ($messageContains !== null) {
+                $this->assertStringContainsString($messageContains, $e->getMessage());
+            }
+        }
+    }
 
+    /**
+     * Builds a client in single-flag mode. Bulk mode is tested in {@see OfrepClientBulkTest}.
+     *
+     * @param array<string, mixed> $options Named {@see OfrepConfig} arguments; `httpClient` is always the recorder.
+     */
+    private function client(RecordingHttpClient $http, array $options = []): OfrepClient
+    {
         return new OfrepClient(
-            new OfrepConfig(
-                $config->getBaseUrl(),
-                $config->getHeaders(),
-                $config->getHeadersFactory(),
-                httpClient: $http,
-            ),
+            new OfrepConfig(...['baseUrl' => 'https://flags.example.com', 'bulkEvaluation' => false, ...$options, 'httpClient' => $http]),
             fn (): int => $this->now,
         );
+    }
+
+    private static function connectionRefused(): ConnectException
+    {
+        return new ConnectException('connection refused', new Request('POST', 'https://flags.example.com'));
     }
 
     private static function ok(): Response
