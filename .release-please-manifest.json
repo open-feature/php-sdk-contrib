@@ -5,7 +5,7 @@
   "providers/CloudBees": "1.1.0",
   "providers/Flagd": "2.0.0",
   "providers/Split": "1.0.1",
-  "providers/GoFeatureFlag": "1.2.0",
+  "providers/GoFeatureFlag": "1.3.0",
   "providers/Flagsmith": "0.1.2",
   "providers/Ofrep": "0.0.0"
 }
