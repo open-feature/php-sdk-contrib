@@ -200,6 +200,24 @@ class FlagdProviderEvaluationV2Test extends TestCase
         $this->assertSame(['string' => 'hello', 'int' => 42, 'float' => 3.14, 'bool' => true], $details->getMetadata());
     }
 
+    public function testResolvesNumericStringMetadataKeys(): void
+    {
+        $provider = $this->v2Provider('{"value":true,"reason":"STATIC","variant":"on","metadata":{"0":"zero","42":true}}');
+
+        $details = $provider->resolveBooleanValue('any-key', false, null);
+
+        // PHP coerces numeric-string JSON object keys to int, while the SDK docblock types metadata as array<string, ...>.
+        /** @phpstan-ignore method.impossibleType */
+        $this->assertSame(['0' => 'zero', '42' => true], $details->getMetadata());
+
+        $disabledProvider = $this->v2Provider('{"reason":"DISABLED","metadata":{"0":"zero"}}');
+
+        $disabledDetails = $disabledProvider->resolveBooleanValue('any-key', false, null);
+
+        /** @phpstan-ignore method.impossibleType */
+        $this->assertSame(['0' => 'zero'], $disabledDetails->getMetadata());
+    }
+
     public function testResolvesFlagMetadataAcrossAllValueTypes(): void
     {
         $provider = $this->v2Provider('{"value":"abc","reason":"STATIC","variant":"v","metadata":{"scope":"str"}}');

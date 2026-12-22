@@ -157,8 +157,8 @@ class HttpService implements ServiceInterface
         $metadata = [];
         /** @var mixed $value */
         foreach ($decoded as $key => $value) {
-            if (is_string($key) && (is_bool($value) || is_float($value) || is_int($value) || is_string($value))) {
-                $metadata[$key] = $value;
+            if (is_bool($value) || is_float($value) || is_int($value) || is_string($value)) {
+                $metadata[(string) $key] = $value;
             }
         }
 
