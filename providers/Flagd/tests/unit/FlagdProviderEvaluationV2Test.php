@@ -187,6 +187,77 @@ class FlagdProviderEvaluationV2Test extends TestCase
         $this->assertNotNull($details->getError());
     }
 
+    // --------------------------------------------------------------- metadata
+
+    public function testResolvesFlagMetadataForAllScalarTypes(): void
+    {
+        $provider = $this->v2Provider(
+            '{"value":true,"reason":"TARGETING_MATCH","variant":"test","metadata":{"string":"hello","int":42,"float":3.14,"bool":true}}',
+        );
+
+        $details = $provider->resolveBooleanValue('any-key', false, null);
+
+        $this->assertSame(['string' => 'hello', 'int' => 42, 'float' => 3.14, 'bool' => true], $details->getMetadata());
+    }
+
+    public function testResolvesFlagMetadataAcrossAllValueTypes(): void
+    {
+        $provider = $this->v2Provider('{"value":"abc","reason":"STATIC","variant":"v","metadata":{"scope":"str"}}');
+        $details = $provider->resolveStringValue('any-key', '', null);
+
+        $this->assertSame(['scope' => 'str'], $details->getMetadata());
+
+        $provider = $this->v2Provider('{"value":"7","reason":"STATIC","variant":"v","metadata":{"scope":"int"}}');
+        $details = $provider->resolveIntegerValue('any-key', 1, null);
+
+        $this->assertSame(['scope' => 'int'], $details->getMetadata());
+
+        $provider = $this->v2Provider('{"value":1.5,"reason":"STATIC","variant":"v","metadata":{"scope":"flt"}}');
+        $details = $provider->resolveFloatValue('any-key', 1.0, null);
+
+        $this->assertSame(['scope' => 'flt'], $details->getMetadata());
+
+        $provider = $this->v2Provider('{"value":{"a":1},"reason":"STATIC","variant":"v","metadata":{"scope":"obj"}}');
+        $details = $provider->resolveObjectValue('any-key', [], null);
+
+        $this->assertSame(['scope' => 'obj'], $details->getMetadata());
+    }
+
+    public function testEmptyOrMissingMetadataReturnsEmptyArray(): void
+    {
+        $provider = $this->v2Provider('{"value":true,"reason":"STATIC","variant":"on","metadata":{}}');
+        $details = $provider->resolveBooleanValue('any-key', false, null);
+
+        $this->assertSame([], $details->getMetadata());
+
+        $provider = $this->v2Provider('{"value":true,"reason":"STATIC","variant":"on"}');
+        $details = $provider->resolveBooleanValue('any-key', false, null);
+
+        $this->assertSame([], $details->getMetadata());
+    }
+
+    public function testFiltersNonScalarMetadataValues(): void
+    {
+        $provider = $this->v2Provider(
+            '{"value":true,"reason":"STATIC","variant":"on","metadata":{"valid":"ok","nested":{"a":1},"list":[1,2],"empty":null}}',
+        );
+
+        $details = $provider->resolveBooleanValue('any-key', false, null);
+
+        $this->assertSame(['valid' => 'ok'], $details->getMetadata());
+    }
+
+    public function testDisabledFlagPreservesMetadata(): void
+    {
+        $provider = $this->v2Provider('{"reason":"DISABLED","metadata":{"experiment":true,"owner":"onboarding"}}');
+
+        $details = $provider->resolveBooleanValue('any-key', false, null);
+
+        $this->assertFalse($details->getValue());
+        $this->assertEquals(Reason::DISABLED, $details->getReason());
+        $this->assertSame(['experiment' => true, 'owner' => 'onboarding'], $details->getMetadata());
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private function v2Provider(string $body): FlagdProvider
