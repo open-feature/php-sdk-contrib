@@ -30,6 +30,11 @@ use Psr\Http\Message\RequestFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\StreamFactoryInterface;
 
+use function is_array;
+use function is_bool;
+use function is_float;
+use function is_int;
+use function is_string;
 use function json_decode;
 use function json_encode;
 use function sprintf;
@@ -109,6 +114,7 @@ class HttpService implements ServiceInterface
     {
         $message = $this->createResponseMessage($flagType);
         $message->mergeFromJsonString($payload);
+        $metadata = $this->readMetadata($message);
 
         // v2 declares `value` as an `optional` field, so an unset value is authoritative: it means
         // the flag resolved without one (a disabled flag, or a flag with no default variant).
@@ -116,6 +122,7 @@ class HttpService implements ServiceInterface
             return FlagdResponseResolutionDetailsAdapter::forAbsentValue(
                 $defaultValue,
                 $this->nonEmptyOrNull($message->getReason()),
+                $metadata,
             );
         }
 
@@ -123,7 +130,39 @@ class HttpService implements ServiceInterface
             'value' => $this->readValue($message),
             'variant' => $message->hasVariant() ? $message->getVariant() : null,
             'reason' => $this->nonEmptyOrNull($message->getReason()),
+            'metadata' => $metadata,
         ]);
+    }
+
+    /**
+     * @return array<string, bool|float|int|string>
+     */
+    private function readMetadata(
+        ResolveBooleanResponse | ResolveFloatResponse | ResolveIntResponse | ResolveObjectResponse | ResolveStringResponse $message,
+    ): array {
+        if (!$message->hasMetadata()) {
+            return [];
+        }
+
+        $struct = $message->getMetadata();
+        if (!$struct instanceof Struct) {
+            return [];
+        }
+
+        $decoded = json_decode($struct->serializeToJsonString(), true);
+        if (!is_array($decoded)) {
+            return [];
+        }
+
+        $metadata = [];
+        /** @var mixed $value */
+        foreach ($decoded as $key => $value) {
+            if (is_bool($value) || is_float($value) || is_int($value) || is_string($value)) {
+                $metadata[(string) $key] = $value;
+            }
+        }
+
+        return $metadata;
     }
 
     /**
