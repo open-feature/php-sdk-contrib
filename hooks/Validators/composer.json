@@ -29,7 +29,7 @@
     "friendsofphp/php-cs-fixer": "^3.95",
     "hamcrest/hamcrest-php": "^2.1",
     "mdwheele/zalgo": "^0.3.1",
-    "mikey179/vfsstream": "v1.6.12",
+    "mikey179/vfsstream": "v1.6.13",
     "mockery/mockery": "^1.6",
     "phan/phan": "^6.0",
     "php-parallel-lint/php-console-highlighter": "^1.0",
