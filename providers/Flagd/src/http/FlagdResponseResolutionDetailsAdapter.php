@@ -53,10 +53,15 @@ class FlagdResponseResolutionDetailsAdapter
      * (`DISABLED`) and a flag with no default variant (`DEFAULT`).
      *
      * @param mixed[]|bool|DateTime|float|int|string|null $defaultValue
+     * @param array<string, bool|float|int|string>|null $metadata
      */
-    public static function forAbsentValue(mixed $defaultValue, ?string $reason): ResolutionDetails
+    public static function forAbsentValue(mixed $defaultValue, ?string $reason, ?array $metadata = null): ResolutionDetails
     {
         $builder = (new ResolutionDetailsBuilder())->withValue($defaultValue);
+
+        if ($metadata !== null) {
+            $builder->withMetadata($metadata);
+        }
 
         if ($reason !== null && $reason !== '') {
             $builder->withReason($reason);
@@ -66,7 +71,7 @@ class FlagdResponseResolutionDetailsAdapter
     }
 
     /**
-     * @param array{value: mixed[]|bool|DateTime|float|int|string|null, variant: ?string, reason: ?string} $response
+     * @param array{value: mixed[]|bool|DateTime|float|int|string|null, variant: ?string, reason: ?string, metadata?: array<string, bool|float|int|string>|null} $response
      */
     public static function forSuccess(array $response): ResolutionDetails
     {
@@ -80,6 +85,10 @@ class FlagdResponseResolutionDetailsAdapter
 
         if (isset($response['reason'])) {
             $builder->withReason($response['reason']);
+        }
+
+        if (isset($response['metadata'])) {
+            $builder->withMetadata($response['metadata']);
         }
 
         return $builder->build();
