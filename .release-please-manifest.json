@@ -7,5 +7,5 @@
   "providers/Split": "1.0.1",
   "providers/GoFeatureFlag": "1.2.0",
   "providers/Flagsmith": "0.1.2",
-  "providers/Ofrep": "0.0.0"
+  "providers/Ofrep": "1.0.0"
 }
