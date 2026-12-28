@@ -42,6 +42,7 @@
     "phpstan/phpstan-mockery": "^2.0",
     "phpstan/phpstan-phpunit": "^2.0",
     "phpunit/phpunit": "^11.5",
+    "predis/predis": "3.8.2 as 2.4.1",
     "psalm/plugin-mockery": "^1.3",
     "psalm/plugin-phpunit": "^0.22",
     "ramsey/coding-standard": "^2.4",
