@@ -18,6 +18,20 @@ This package also builds on various PSRs (PHP Standards Recommendations) such as
 composer require open-feature/split-provider
 ```
 
+### Composer blocks `predis/predis`
+
+The Split SDK requires `predis/predis` `^2.0`, but the fixes for its current [security advisories](https://github.com/predis/predis/security/advisories) were only released in 3.8.2, so Composer may refuse to install this package. Until the Split SDK [supports Predis 3](https://github.com/splitio/php-client/issues/238), you can alias the patched release in your application's root `composer.json`:
+
+```json
+{
+  "require": {
+    "open-feature/split-provider": "*",
+    "predis/predis": "3.8.2 as 2.4.1"
+  }
+}
+```
+This will be removed in the future.
+
 ## Usage
 
 The `SplitProvider` client constructor takes a single optional argument with 3 fields, their default values correspond to the default arguments supplied to the flagd server:
