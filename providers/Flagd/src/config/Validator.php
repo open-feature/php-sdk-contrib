@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OpenFeature\Providers\Flagd\config;
 
+use OpenFeature\Providers\Flagd\errors\InvalidConfigException;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
 use Psr\Http\Message\StreamFactoryInterface;
@@ -71,11 +72,15 @@ class Validator
 
     private static function validateHost(mixed $host): string
     {
+        if (is_null($host)) {
+            return Defaults::DEFAULT_HOST;
+        }
+
         if (is_string($host) && preg_match(self::VALID_HOST_REGEXP, $host)) {
             return $host;
         }
 
-        return Defaults::DEFAULT_HOST;
+        throw new InvalidConfigException('Invalid host in flagd provider config');
     }
 
     private static function validatePort(mixed $port): int
